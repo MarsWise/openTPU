@@ -216,7 +216,7 @@ def main() -> int:
     if board is not None and not a.profile and not a.no_cache:
         from opentpu.target import arch_hash
         cache = RG.PlanCache("sd15")
-        key = cache.key("txt2img", 2, arch_hash(cfg), info.get("build_id"), cfg.DRAM_BYTES,
+        key = cache.key("txt2img", 3, arch_hash(cfg), info.get("build_id"), cfg.DRAM_BYTES,
                         a.size, a.steps, a.guidance, sampler, decoder,
                         RG.files_id(U / "text_encoder/model.fp16.safetensors", *unet,
                                     U / "vae/diffusion_pytorch_model.fp16.safetensors",
@@ -229,7 +229,9 @@ def main() -> int:
                   f"{time.time() - t0:.0f} s, no build or compile", flush=True)
     t0 = time.time()
     if hit is None:
-        g = S.SDGraph(cfg, 3 << 29)                     # constants from 1.5 GiB
+        # constants from 1.5 GiB (256 px: activations 1.35 GiB with DDIM + the VAE); 512 px
+        # LCM + TAESD: the UNet's evaluation lays out 1.9 GiB -> constants from 2 GiB
+        g = S.SDGraph(cfg, 3 << 29 if a.size <= 256 else 1 << 31)
         sd = S.SD(W)
         img_t, seed_t, _ = S.build_txt2img(g, sd, ids_c, ids_u, h, w, a.steps, a.guidance,
                                            sampler=sampler, decoder=decoder)

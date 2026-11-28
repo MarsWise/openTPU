@@ -22,6 +22,13 @@
   diffusers (ISA SIMULATED). Real-size run and timing: card pending (`r8_sd.cmd`).
 - Card: `r8_sd.cmd` (LCM + TAESD + --ref; `r8_sd.cmd ddim` adds the 20-step DDIM run),
   `r8_media_profile.cmd` profiles the LCM pipeline too.
+- **On the card (25984bb7, 256 px, ECC 0 / 0, PHYSICAL):** 1.093 Gcycles, run 8.2 s against
+  DDIM's 10.48 Gcycles / 78.6 s (9.6x); wall 10 s, build 40 s once. The picture was horizontal
+  stripes, no fox: the same as diffusers fp32 on CPU here with the same LoRA, schedule and
+  noise (so the device is right). The LoRA merge equals diffusers' own load + fuse_lora (peft)
+  on all 278 weights (norm ratio 1.0000, cos > 0.99999). LCM-LoRA at 256 px is outside what it
+  works for: the same reference at 512 px gives a clean fox. 512 px: the UNet's evaluation
+  lays out 1.9 GiB of activations -> constants from 2 GiB; `r8_sd` now runs LCM at 512 px.
 
 ## Host plan cache for SD / Kokoro; Kokoro AdaIN + Snake + padding fused (2026-11-25)
 

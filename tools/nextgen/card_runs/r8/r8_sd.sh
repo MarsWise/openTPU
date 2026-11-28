@@ -1,8 +1,8 @@
 #!/bin/bash
 # Claude: Stable Diffusion 1.5 text to image on the card, every model operation on the device (opentpu/sd_graph.py,
 # tools/sd_card.py). Default: LCM-LoRA (merged into the UNet as it is read) with 4 LCMScheduler steps, guidance 1 (one
-# UNet evaluation a step), the noise drawn on the device, TAESD's decoder; 256 px, then --ref (diffusers fp32 on the
-# host CPU from the same latent and noise: cosine, PSNR). "ddim" as the first argument: also the 20-step DDIM run
+# UNet evaluation a step), the noise drawn on the device, TAESD's decoder; 512 px (LCM-LoRA at 256 px gives no usable
+# picture, in diffusers too), then --ref when diffusers is installed (fp32 on the host CPU, same latent and noise). "ddim" as the first argument: also the 20-step DDIM run
 # with guidance 7.5 and the VAE. LCM-LoRA (openrail++) and TAESD (MIT) are fetched once into ~/llm_card at most
 # 2 MB/s, sha256 pinned. Zeros over DRAM first; ECC before / after. No bitstream load, no rescan, no calibration change.
 set -u
@@ -41,8 +41,8 @@ b = Board(XdmaTransport('/dev/xdma0'), check=False); b.scrub(force=True); i = b.
 print('   scrubbed; build', hex(i.get('build_id') or 0), 'ECC', memcal.ecc(b.t), 'temp', i.get('temp_c'))"
 rc=0
 PR="${PROMPT:-a photo of a red fox in the snow}"
-echo; echo "######## $(date +%H:%M:%S) 256 px, LCM-LoRA ${LCM_STEPS:-4} steps, TAESD, the reference on the host"
-timeout 3600 "$P" tools/sd_card.py --sd "$S" --size 256 --lcm-lora "$L/pytorch_lora_weights.safetensors" \
+echo; echo "######## $(date +%H:%M:%S) ${LCM_SIZE:-512} px, LCM-LoRA ${LCM_STEPS:-4} steps, TAESD, the reference on the host"
+timeout 3600 "$P" tools/sd_card.py --sd "$S" --size ${LCM_SIZE:-512} --lcm-lora "$L/pytorch_lora_weights.safetensors" \
   --taesd "$T/diffusion_pytorch_model.safetensors" --steps ${LCM_STEPS:-4} --prompt "$PR" \
   --seed 42 --out /tmp/sd_lcm.png --ref || rc=1
 if [ "${1:-}" = ddim ]; then
