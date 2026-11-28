@@ -113,3 +113,13 @@ only otpu_clk2x.tcl, the Makefile and create_project.tcl (to read when porting).
 r5x's (the r8 timing commits taken out), so the 60 conflicts of 16.11 are to be redone against
 it. The GitHub API (pull requests, issues) is not reachable from this session; ls-remote and
 shallow fetches are.
+
+## Upstream check 2026-11-29
+
+`git fetch` of all 192 FeSens branches into `refs/remotes/fesens/*` (read only): main still
+`d84db557` (merge of #11, 2026-11-11). Newest branch commits: `fix-labels` d67cc2ea (11.11, in
+main), `bcu1525-public` a22032fc (10.11, the card naming its image: already listed PORT LATER),
+then `litepcie` ca47de35 (15.10). No commit on any branch after 2026-11-11: nothing to review.
+Pull requests and issues: the GitHub API is not enabled for this session and github.com refuses
+the web fetch (robots), so they were not checked. The 2026-11-16 decision stands (DEFER the
+WG / BCU1525 core; port the small host items later).
