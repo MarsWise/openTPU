@@ -1046,3 +1046,4 @@ separate confirmation before any PCIe-changing operation.
 - SOFTWARE VERIFIED: `opentpu/memplan.py` (multi-model DRAM planner, LRU swap, ESTIMATE of transfer time).
 - Model sweep (container): see `MODEL_CHECK_2026-11-29_RU.md`; history and open items: `TZ_RESTORE_2026-11-29_RU.md`.
 - Still open: MusicGen (not lowered), Woof frame loop / flow head / decoder, Whistle/Mirage (BLOCKED, no reference source), device ARGMAX for non-resident llm_card models, YOLO26n full graph on the card.
+- ISA SIMULATED: MusicGen-small decoder layer 0 == transformers `MusicgenDecoderLayer` (cos 0.99999, `opentpu/musicgen_graph.py`); rest of MusicGen PLANNED.
