@@ -34,6 +34,15 @@ fetch madebyollin/taesd config.json "$T" - &&
 fetch madebyollin/taesd README.md "$T" - || { echo "== LCM-LoRA / TAESD not available"; exit 1; }
 
 export PYTHONPATH=$R
+# DDR3 termination: the sweep of 2026-11-29 found only drive 40 ohm / RTT_NOM 40 without ECC events under load
+# (tools/ddr_odt_sweep.py; one clean run of six, not yet repeated). ODT=none leaves the build's values; the
+# preset is volatile and put back when this script ends.
+ODT=${ODT:-drv40_nom40}
+if [ "$ODT" != none ]; then
+  echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
+  "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }
+  trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
+fi
 # the --ref check needs diffusers in the reference Python (approved by the user 2026-11-29: installed once;
 # the host's Python is 3.10: diffusers 0.41.0, the last for it (0.42+ need 3.11); --no-deps: the environment's other packages stay as they are)
 "$P" -c "import diffusers" 2>/dev/null || { echo "   installing diffusers 0.41.0 into $P's environment (the --ref check)";

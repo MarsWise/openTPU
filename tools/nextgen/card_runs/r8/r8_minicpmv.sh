@@ -16,6 +16,15 @@ git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git mer
   || { echo "SYNC FAILED (host tree: $(git log --oneline -1))"; exit 1; }
 echo "== $(date +%H:%M:%S) $(git log --oneline -1 | cut -c1-90)"
 export PYTHONPATH=$R
+# DDR3 termination: the sweep of 2026-11-29 found only drive 40 ohm / RTT_NOM 40 without ECC events under load
+# (tools/ddr_odt_sweep.py; one clean run of six, not yet repeated). ODT=none leaves the build's values; the
+# preset is volatile and put back when this script ends.
+ODT=${ODT:-drv40_nom40}
+if [ "$ODT" != none ]; then
+  echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
+  "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }
+  trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
+fi
 export OTPU_PROG_CACHE=$HOME/otpu-cache/prog OTPU_IMG_CACHE=$HOME/otpu-cache/img
 export OTPU_PROG_CACHE_FREE_GB=5 OTPU_IMG_CACHE_FREE_GB=5; mkdir -p "$OTPU_PROG_CACHE" "$OTPU_IMG_CACHE"
 df -h "$R/models" | tail -1 | sed 's/^/   disk: /'; free -g | sed -n 2p | sed 's/^/   memory (GB): /'

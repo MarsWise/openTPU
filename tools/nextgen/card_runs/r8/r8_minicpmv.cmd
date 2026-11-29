@@ -27,7 +27,7 @@ ssh %O% %H% "touch ~/%DST%/.copied" || goto fail
 :run
 if exist "%~dp0sync_next.bundle" (copy /y "%~dp0sync_next.bundle" "%~dp0sync.bundle" >nul & del "%~dp0sync_next.bundle")
 scp %O% "%~dp0sync.bundle" "%~dp0r8_minicpmv.sh" %H%:/tmp/ || goto fail
-ssh %O% %H% "tr -d '\r' < /tmp/r8_minicpmv.sh > /tmp/r8_minicpmv_exec.sh && IMG='%IMG%' Q='%Q%' SLICES='%SLICES%' FULL_DONE='%FULL_DONE%' bash -o pipefail -c 'bash /tmp/r8_minicpmv_exec.sh 2>&1 | tee /tmp/r8_minicpmv.log'"
+ssh %O% %H% "tr -d '\r' < /tmp/r8_minicpmv.sh > /tmp/r8_minicpmv_exec.sh && ODT='%ODT%' IMG='%IMG%' Q='%Q%' SLICES='%SLICES%' FULL_DONE='%FULL_DONE%' bash -o pipefail -c 'bash /tmp/r8_minicpmv_exec.sh 2>&1 | tee /tmp/r8_minicpmv.log'"
 set RUNRC=%errorlevel%
 scp %O% %H%:/tmp/r8_minicpmv.log "%~dp0." || set RUNRC=1
 echo.
