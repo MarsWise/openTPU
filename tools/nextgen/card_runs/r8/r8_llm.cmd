@@ -1,5 +1,5 @@
 @echo off
-rem Claude: a real LLM that ran on the ISA simulator only, on the card:  r8_llm.cmd lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory
+rem Claude: a real LLM that ran on the ISA simulator only, on the card:  r8_llm.cmd lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory | bonsai2-2b
 rem maple: Maple-Preview's TQ2_0 GGUF already on the host (r8_fetch_models); a ternary MoE, the experts streamed.
 rem Copies the weights to the host once (lfm3 8 GB, minicpm5 1.5 GB, granite 2.1 GB) and the host tree, runs
 rem tools\llm_card.py: logits against the fp32 reference, greedy tokens, tok/s, ECC. Saves r8_llm_<model>.log here.
@@ -18,7 +18,8 @@ if /i "%M%"=="minicpm5" (set "SRC=C:\ai-models\small\MiniCPM5_2B" & set "PROBE=M
 if /i "%M%"=="granite" (set "SRC=C:\ai-models\small\Granite_4.2_3B" & set "PROBE=granite-4.2-3b-Q4_K_M.gguf")
 if /i "%M%"=="ouro" (set "SRC=C:\ai-models\ouro-1.4b-thinking" & set "PROBE=model.safetensors")
 if /i "%M%"=="dory" (set "SRC=C:\ai-models\dory-4b" & set "PROBE=NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf")
-if not defined SRC (echo model: lfm3, lfm3-fp4, minicpm5, granite, maple, ouro or dory & pause & exit /b 2)
+if /i "%M%"=="bonsai2-2b" (set "SRC=C:\ai-models\ternary\prism-ml--Ternary-Bonsai-2-2B-gguf" & set "PROBE=Ternary-Bonsai-2-2B-PTQ1_0.gguf")
+if not defined SRC (echo model: lfm3, lfm3-fp4, minicpm5, granite, maple, ouro, dory or bonsai2-2b & pause & exit /b 2)
 if not exist "%SRC%\%PROBE%" (echo No %SRC%\%PROBE% & pause & exit /b 1)
 ssh %O% %H% "pgrep -f '[c]laude_exec.sh' >/dev/null" && (echo A measurement run is in progress on the host: wait for it to finish first. & pause & exit /b 1)
 goto copy

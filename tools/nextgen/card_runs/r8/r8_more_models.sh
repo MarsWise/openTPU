@@ -1,6 +1,7 @@
 #!/bin/bash
-# Claude: the models that ran on the ISA simulator only, on the card, through otpu-chat: one fixed prompt, greedy,
-# 64 new tokens, --strict-fpga (no host fallback), TTFT / prefill / decode tok/s, ECC per model. The weights come
+# Claude: the models that ran on the ISA simulator only, on the card (tools/llm_card.py hf: otpu-chat's loaders):
+# "The capital of France is", every row's logits against the family's fp32 reference on the host CPU (a check), the
+# next token the reference's, 32 greedy tokens on the card, ECC per model. The weights come
 # with r8_more_models.cmd (~/llm_card/<name>: safetensors, config and tokenizer files only, no code).
 # r8_more_models.sh [reasonlite lfm25-thinking functiongemma qwen35-4b]. Zeros over DRAM before each model.
 # No bitstream load, no rescan, no calibration change.
@@ -35,8 +36,10 @@ for m in "$@"; do
   echo; echo "######## $(date +%H:%M:%S) $m ($M) $X"
   [ -f "$M/config.json" ] || { echo "== $m: no $M/config.json (r8_more_models.cmd copies it)"; rc=1; continue; }
   card scrub
-  timeout 3600 "$P" -m opentpu.host.chat --model "$M" --backend board --strict-fpga --cap 1024 --plain --greedy \
-    --max-new 64 $X --prompt "The capital of France is" || { echo "== $m FAILED (rc $?)"; rc=1; }
+  # the prompt's logits against the family's fp32 reference (cosine > 0.98, the same next token), then 32 greedy
+  # tokens on the card (tools/llm_card.py hf: CHECK lines, ECC before / after)
+  timeout 3600 "$P" tools/llm_card.py hf "$M" --cap 1024 --new 32 --cos ${COS:-0.98} $X \
+    || { echo "== $m FAILED (rc $?)"; rc=1; }
   card after
 done
 echo; echo "== $(date +%H:%M:%S) DONE rc $rc"

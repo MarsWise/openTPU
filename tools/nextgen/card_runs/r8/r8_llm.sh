@@ -1,6 +1,6 @@
 #!/bin/bash
 # Claude: a real LLM that ran on the ISA simulator only, on the card: tools/llm_card.py
-# (r8_llm.sh lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory). The prompt's logits against the fp32 reference (host CPU,
+# (r8_llm.sh lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory | bonsai2-2b). The prompt's logits against the fp32 reference (host CPU,
 # a check), greedy tokens, tok/s, ECC before / after. Zeros over DRAM first (scrub). The weights
 # come with the .cmd (~/llm_card/<model>). No bitstream load, no rescan, no calibration change.
 set -u
@@ -34,8 +34,10 @@ case "$m" in
             # than a slice's 4096; fp4 down projections: the decode program is 33424 words, more than
             # IMEM's 32768. fp4 gate / up, int8 down at cap 256: 4254 MiB; + fp4 head, cap 128: less (the
             # MemoryError, if any, now lists the parts), the program 29968 words
+  bonsai2-2b) set -- bonsai2 "$W/Ternary-Bonsai-2-2B-PTQ1_0.gguf" --wformat ternary_gsc --cap 256 --cos 0.995 ;;
+            # PTQ1_0's trits as TMM GSC rows (lean: T5 off); ISA: cos 0.99968+, ' Paris'
   granite)  set -- gguf "$W/granite-4.2-3b-Q4_K_M.gguf" --wformat mix --formats gateup=nvfp4,down=fp4 --cos 0.85 ;;
-  *) echo "model: lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory"; exit 2 ;;
+  *) echo "model: lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory | bonsai2-2b"; exit 2 ;;
 esac
 echo "== $(date +%H:%M:%S) $m: tools/llm_card.py $*"
 timeout 7200 "$P" tools/llm_card.py "$@"; rc=$?

@@ -13,6 +13,14 @@ device graph), against the fp32 reference of the same weights:
     python tools/llm_card.py gguf FILE.gguf    a llama-architecture GGUF (MiniCPM5-2B, Granite 4.2)
     python tools/llm_card.py ouro DIR          Ouro-1.4B / 2.6B (looped, llm/ouro_dev.py)
     python tools/llm_card.py dory FILE.gguf    Dory 1.0 4B (looped nGPT, llm/dory.py)
+    python tools/llm_card.py hf DIR            a Hugging Face folder otpu-chat takes (Qwen3 /
+                                               ReasonLite, LFM2 / LFM2.5, Gemma 3 / FunctionGemma,
+                                               Gemma 4, Qwen3.5, the Llama-likes): the reference
+                                               is its family's fp32 reference_logits
+    python tools/llm_card.py bonsai2 FILE.gguf  PrismML's Ternary Bonsai 2 GGUF (PTQ1_0 / PQ2_0 /
+                                               Q2_0): --wformat ternary_gsc (lean: T5 off) or
+                                               ternary_t5; the reference qwen35's fp32 of the
+                                               same weights unfolded (bonsai2_gguf_check)
     python tools/llm_card.py maple FILE.gguf   Maple-Preview (TQ2_0 ternary MoE, llm/maple.py):
                                                --wformat tgsc, --experts slots a layer (the host
                                                streams the others), cap <= 512
@@ -87,6 +95,44 @@ def dory_model(path):
     ids = [index[p] for p in PIECES] if all(p in index for p in PIECES) else \
         [1784, 8961, 1307, 5498, 1395]          # (tests/test_dory.py's "The capital of France is")
     return (spec, DY.Weights(spec, R), ids, lambda: DY.reference_logits(spec, R, ids),
+            lambda t: "".join(vocab[i] for i in t).replace("Ġ", " ").replace("Ċ", "\n"))
+
+
+def hf_model(path):
+    """A Hugging Face folder as otpu-chat loads it (llm.load_spec, qwen3.load_weights; the
+    folder's .py files are not run), the prompt through its tokenizer.json (with the special
+    tokens its post-processor adds: Gemma's BOS), the reference of the Spec's own module (Gemma's
+    with its soft cap, as the engine's logits)."""
+    import importlib
+    import tokenizers
+    from opentpu.llm import load_spec
+    from opentpu.llm.qwen3 import load_weights
+    spec, W = load_spec(path), load_weights(path)
+    mod = importlib.import_module(type(spec).__module__)
+    tok = tokenizers.Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+    ids = tok.encode(PROMPT).ids
+
+    def reference():
+        r = mod.reference_logits(spec, W, ids)
+        if mod.__name__.endswith(".gemma4"):     # (qwen3's `softcap` is the kernel's)
+            return mod.softcap(spec, r)
+        return r
+    return spec, W, ids, reference, tok.decode
+
+
+def bonsai2_model(path):
+    import dataclasses
+    import bonsai2_gguf_check as C
+    from opentpu.llm import bonsai2 as B
+    from opentpu.llm import qwen35 as Q
+    values, spec = B.load_gguf(path)
+    w = getattr(values, "source", values)
+    vocab = w.g.kv["tokenizer.ggml.tokens"]
+    index = {p: i for i, p in enumerate(vocab)}
+    ids = [index[p] for p in PIECES]
+    return (spec, values, ids,
+            lambda: Q.reference_logits(dataclasses.replace(spec, native_bonsai=False),
+                                       C._Effective(w, values=values), ids),
             lambda t: "".join(vocab[i] for i in t).replace("Ġ", " ").replace("Ċ", "\n"))
 
 
@@ -169,7 +215,7 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("kind", choices=["lfm3", "gguf", "maple", "ouro", "dory"])
+    ap.add_argument("kind", choices=["lfm3", "gguf", "maple", "ouro", "dory", "hf", "bonsai2"])
     ap.add_argument("path")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--isa", action="store_true")
@@ -185,7 +231,8 @@ def main() -> int:
         os.environ["OTPU_FORMATS"] = a.formats
     spec, W, ids, reference, decode = {"lfm3": lfm3_model, "gguf": gguf_model,
                                        "maple": maple_model, "ouro": ouro_model,
-                                       "dory": dory_model}[a.kind](a.path)
+                                       "dory": dory_model, "hf": hf_model,
+                                       "bonsai2": bonsai2_model}[a.kind](a.path)
     name = f"{a.kind} {Path(a.path).name}"
     if a.isa:
         from opentpu.isasim import board_config
