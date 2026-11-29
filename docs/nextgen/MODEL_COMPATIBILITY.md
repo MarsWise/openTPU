@@ -14,6 +14,7 @@ r8_speed, r8_ttft; ECC 0 / 0 except one r8_ttft step, VERIFIED_RESULTS.csv).
 | LFM2.5-230M | PHYS lean | 66.9 int8, 96.7 fp4 | - |
 | BitNet b1.58 2B4T, vLLM 4 slots (sampled / greedy / logprobs) | PHYS lean | 17.7 | 4-bit head |
 | Bonsai 2 4B (GRQ QUAD) | PHYS lean ed482f26 | 10.13 (46a18fc1: 8.5; plain GRQ 3.4) | MXU 63 % MAC at 80 % DRAM, MXU_STARVE 10.5 %: the per-K-block drain wait (overlap: RTL) |
+| Cactus Needle 3 121M (tool calling; mHC 4 lanes, engram, Hadamard MLP, gated GQA) | ISA SIMULATED (2026-11-29): the NumPy reference equals Cactus's own Flax model (cos 1.000000, max diff 1.4e-4 on 12 ids); the whole 20-layer graph on the ISA cos 0.9995-0.99999 (8 rows); a reference tool call: get_weather {city: Tbilisi}. Engram indices hashed on the host (no integer XOR / multiply VOP) | - | card: r8_needle3.cmd |
 | Cactus Needle 26M int8 / CQ4 | PHYS lean, == ISA | 19.7 / 16.7 | decoder step at run arguments (one program a prompt): card 675 / 457 tok/s int8 / CQ4 (was 19.7 / 16.7); device token loop |
 | LFM3 text decoder | PHYS lean | 8.3 | SWA / context past 255 |
 | MiniCPM5-2B Q4_K_M | PHYS lean | 6.7 | chat template |

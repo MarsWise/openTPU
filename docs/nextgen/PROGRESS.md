@@ -1,5 +1,19 @@
 # Nextgen implementation progress
 
+## Bonsai 1-bit without BIN; Cactus Needle 3 on the device; llm_card hf / bonsai2 (2026-11-29)
+
+- **Bonsai 1-bit (ISA SIMULATED):** every MLX affine group of Bonsai-1.7B-mlx-1bit (197 tensors)
+  has bias = -scale / 2, so each weight is +-scale / 2: TMM GSC's ternary values, packed
+  losslessly (wformat tgsc, head tgsc). cos 0.9999 to fp32, ' Paris'. No TMM BIN needed.
+- **Cactus Needle 3 (ISA SIMULATED):** opentpu/llm/needle3.py (reference, equal to Cactus's Flax
+  model) and opentpu/needle3_graph.py (every operation on the device; new VPU kernels only for
+  mHC, taps, the engram gate, a row softmax and the gained SiLU; the Hadamard MLP folded to
+  dense matrices on the host). Sinkhorn runs in the log domain: Needle 3's logits spread over
+  ~230 within a 4 x 4 matrix, beyond fp32's exp range. Engram indices: hashed on the host.
+  tools/needle3_card.py: one chain for T_max positions, a token's rows copied by one program.
+- **llm_card hf / bonsai2:** r8_more_models checks ReasonLite / LFM2.5-thinking / FunctionGemma
+  (and bonsai-1bit) against their fp32 references; r8_llm bonsai2-2b.
+
 ## SD 1.5: LCM-LoRA (4 steps, no guidance) and the TAESD decoder on the device (2026-11-26)
 
 - **Files (fetched at most 2 MB/s, sha256 pinned):** latent-consistency/lcm-lora-sdv1-5
