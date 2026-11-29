@@ -65,3 +65,27 @@ residual adds are the convolutions' epilogues, the head's sigmoids their activat
 input image, reading the three head levels, the box decode (grid, exp, stride) and NMS.
 ISA simulator, 416² dog.jpg: 470,154 instructions; detections IoU 0.963 / 0.988 / 0.916 to the
 float model's.
+
+
+## YOLO26n 640² (`opentpu/onnx_cnn.py`, `tools/yolo26_layers.py`, 2026-11-29)
+
+Model: HF export of YOLO26n (opset 18, `model.onnx` sha256 `cda08d94...`, 9.9 MB): `pixel_values`
+[1, 3, 640, 640] -> `logits` [1, 300, 80], `pred_boxes` [1, 300, 4] (end-to-end head: no NMS,
+TopK 300). Evidence: SOFTWARE VERIFIED (interpreter == onnxruntime) and ISA SIMULATED (layers).
+**Not lowered to a resident card graph yet: nothing here ran on the card.**
+
+| Operator (count) | Placement | Status |
+|---|---|---|
+| Conv 1x1 (55), 3x3 (32), 3x3 stride 2 (7) | MXU `conv2d` (int8, BN folded; 87 of 102 convs are SiLU) | ISA, all geometries, rel 0.003-0.014 |
+| Conv 3x3 depthwise (8: 64 / 80 / 128 / 256 ch) | VPU `depthwise2d` | ISA, rel 0 |
+| MaxPool 5x5 (3, SPPF) | VPU `maxpool2d` | existing kernel (YOLOX), not re-run here |
+| Resize nearest x2 (2) | `copy_rows` | existing kernel, not re-run here |
+| Slice / Split / Concat (18 / 4 / 23) | channel views, producer writes into the concatenation's slice | cnngraph does this for YOLOX; not lowered for this graph |
+| MatMul + Softmax (4 + 2: PSA attention, model.10 and model.22) | `kernels/sdpa.py` (MXU QK^T and PV, VPU softmax) | ISA, rel 0.0015 / 0.0038; 400 queries need 4 calls (IMEM) |
+| Reshape / Transpose / Unsqueeze / Squeeze / Tile (12 / 6 / 5 / 4 / 2) | layout | not lowered |
+| ReduceMax, TopK 300, GatherElements (1 / 1 / 2) | VCMP + `sort.py` / `gather.py` | kernels exist; this head's use not lowered or run |
+| Sub / Div / Add / Mul (box decode) | VPU eltwise | not lowered |
+
+Open for the card run: the graph lowering (cnngraph for an ONNX graph with the C2PSA block and the
+one2one head), COCO accuracy against the framework (the HF checkpoint's own reported mAP), and the
+host/device placement report for `--strict-fpga`.
