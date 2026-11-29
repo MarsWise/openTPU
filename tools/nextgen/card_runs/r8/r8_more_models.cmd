@@ -19,6 +19,7 @@ for %%m in (%LIST%) do (
   if /i "%%m"=="functiongemma" set "SRC=%A%\agents\FunctionGemma_270M"
   if /i "%%m"=="qwen35-4b" set "SRC=%A%\coding\Qwen3.5_4B_Qwenputer"
   if /i "%%m"=="bonsai-1bit" set "SRC=HOST"
+  if /i "%%m"=="huihui-qwen35-4b" set "SRC=HOST"
   if not defined SRC (echo unknown model %%m & pause & exit /b 2)
   if /i "!SRC!"=="HOST" (echo %%m: the host fetches it) else (
   ssh %O% %H% "mkdir -p ~/llm_card/%%m; test -f ~/llm_card/%%m/.copied" || (

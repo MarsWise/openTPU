@@ -978,3 +978,22 @@ The verified build outputs and reports are under `build/vivado-m4-20261017-r2/pr
 the pre-existing board image and make a rollback plan before any programming. The current bitstream
 has not been programmed; PCIe/DMA testing requires successful read-only Linux-host discovery and
 separate confirmation before any PCIe-changing operation.
+
+## 2026-11-29 (late): card results, Needle 3 card fixes, DDR3 ODT/RON sweep, LFM2.5-8B, Qwen3.5-4B (huihui)
+
+- PHYSICAL FPGA VERIFIED on 16b4564a-lean (CFG_HASH 0x81dc3958, card tests 17/17, ECC 0/0):
+  reasonlite, lfm25-thinking, Bonsai 1.7B 1-bit (TGSC, cos 0.9999, 2.04 tok/s), Ternary Bonsai 2 2B
+  (cos > 0.9999, 14.5 tok/s). FunctionGemma: one prompt row at cos 0.966 (next token correct): its
+  threshold is 0.95 (int8 activations).
+- Needle 3 on the card failed to compile (copy_k TMEM, mHC gates 18761 instructions and q/k norm 4442
+  > IMEM 4096): row-blocked copies, gates per act_rows, norms per 480 rows. T=160 now compiles (2159
+  programs, max 25632 words). SOFTWARE VERIFIED; the card run is pending (r8_needle3.cmd).
+- tools/ddr_odt_sweep.py + r8_ddr_odt.cmd (approved 2026-11-29, the user runs it): MR1 drive / RTT_NOM and
+  MR2 RTT_WR per trial, host calibration of both channels with a modified init sequence, PaddleOCR-VL
+  as the load, ECC per trial; at the end the core's CPU calibrates again with the build's values.
+  The mode registers are volatile; a change of the build's init is a rebuild (not done).
+- r8_lfm8b.cmd: LFM2.5-8B-A1B (LiquidAI/LFM2.5-8B-A1B, 17 GB, sha pinned) fetched on the host, its pool
+  packed once by 4 workers, otpu-chat --strict-fpga with streamed experts.
+- r8_more_models.cmd huihui-qwen35-4b: huihui-ai/Huihui-Qwen3.5-4B-abliterated safetensors (the same
+  weights as its GGUF; no GGUF loader for qwen35 needed), fp4.
+- r8_sd.sh installs diffusers 0.43.0 into the reference environment for the --ref check (approved).

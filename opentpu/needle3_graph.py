@@ -222,6 +222,11 @@ def _pad_rows(w, src):
     return out
 
 
+def _copy(g, name, x: RG.DT, dst) -> None:
+    """x -> dst(r0, r1) in row blocks that fit TMEM (a whole [160, 768] is 122880 words)."""
+    g._rowwise(name, RG.copy_k, x.L, x.C, lambda r0, r1: dict(x=x.rows(r0, r1), y=dst(r0, r1)))
+
+
 def build(g: RG.Graph, spec: N.Spec, W: dict, ids, layers: int | None = None,
           dbg: dict | None = None, dbg_layer: int = 0) -> RG.DT:
     """The prompt's logits [T, out_vocab] (one causal pass; T <= the window). layers: the
@@ -243,7 +248,8 @@ def build(g: RG.Graph, spec: N.Spec, W: dict, ids, layers: int | None = None,
                 [(t, r, 0) for r, t in enumerate(ids)], d, name="embed")
     s = g.tensor(T, n * d)
     for i in range(n):
-        g.op(f"lanes.{i}", RG.copy_k, x=x0.rows(), y=Tensor(s.addr + 4 * i * d, (T, d), (n * d, 1)))
+        _copy(g, f"lanes.{i}", x0, lambda r0, r1, i=i: Tensor(s.addr + 4 * (r0 * n * d + i * d),
+                                                             (r1 - r0, d), (n * d, 1)))
 
     # ---- engram: per site (ek, ev), its rows fetched by the host-computed indices
     idx = N.engram_indices(ids, spec.orders, spec.ehash, spec.slots)
@@ -296,7 +302,9 @@ def build(g: RG.Graph, spec: N.Spec, W: dict, ids, layers: int | None = None,
                                f32(W[S + "mhc_b_post"][l]) + post_off[l],
                                f32(W[S + "mhc_b_res"][l]).reshape(-1)])
         z = g.linear(nx, wcat, bcat, name=tag + ".mhc")
-        g.op(tag + ".gates", mhc_gates_k, z=z.rows(), n=n)
+        rb = g.cfg.act_rows                 # (20 Sinkhorn iterations: ~1900 VOPs a row block,
+        for i, r0 in enumerate(range(0, T, rb)):           # IMEM holds 4096 instructions)
+            g.op(f"{tag}.gates.{i}", mhc_gates_k, z=z.rows(r0, min(T, r0 + rb)), n=n)
         u0 = g.tensor(T, d)
         g.op(tag + ".in", mhc_in_k, s=s.rows(), h=z.rows(), u=u0.rows(), n=n, d=d)
 
@@ -329,8 +337,10 @@ def build(g: RG.Graph, spec: N.Spec, W: dict, ids, layers: int | None = None,
             gain = np.zeros(DH, np.float32)
             gsrc = _qk_rows(1, qk)
             gain[gsrc >= 0] = (1 + gw(P + f"{nm}_norm/scale", l))[gsrc[gsrc >= 0]] * shrink
-            view = RG.DT(proj[nm].addr, T * heads, DH)
-            g.rms_norm(view, gain, N.EPS * qk / DH, y=view, name=f"{tag}.{nm}norm")
+            per = 480                       # (rows a program: IMEM's 4096 instructions)
+            for i, r0 in enumerate(range(0, T * heads, per)):
+                view = RG.DT(proj[nm].addr + 4 * r0 * DH, min(per, T * heads - r0), DH)
+                g.rms_norm(view, gain, N.EPS * qk / DH, y=view, name=f"{tag}.{nm}norm.{i}")
             g.op(f"{tag}.{nm}rope", RG.rope_k, x=proj[nm].rows(), cos=ct.rows(), sin=st_.rows(),
                  y=proj[nm].rows(), H=heads, dh=DH)
         o = g.attention(proj["q"], proj["k"], proj["v"], H, KV, DH, groups,
@@ -341,7 +351,7 @@ def build(g: RG.Graph, spec: N.Spec, W: dict, ids, layers: int | None = None,
         a = g.linear(o, gw(P + "out_proj/kernel", l).T, None, name=tag + ".out")
         a2 = g.rms_norm(a, 1 + gw("post_attn_norm/scale", l), N.EPS, name=tag + ".postnorm")
         x1 = g.tensor(T, d)
-        g.op(tag + ".x1", RG.copy_k, x=x.rows(), y=x1.rows())
+        _copy(g, tag + ".x1", x, lambda r0, r1: x1.rows(r0, r1))
         g.axpy(x1, a2, float(N.sigmoid(np.float64(W[B + "attn_gate"][l]))), name=tag + ".res1")
         # -- Hadamard MLP (folded)
         up, b2, down, V, U = N.hadamard_fold(W, l, d)
@@ -356,7 +366,7 @@ def build(g: RG.Graph, spec: N.Spec, W: dict, ids, layers: int | None = None,
         m = g.linear(ha, down, None, name=tag + ".down")
         # y = block(u0) - u0 = x1 + m - u0
         y = g.tensor(T, d)
-        g.op(tag + ".y", RG.copy_k, x=x1.rows(), y=y.rows())
+        _copy(g, tag + ".y", x1, lambda r0, r1: y.rows(r0, r1))
         g.axpy(y, m, 1.0, name=tag + ".ym")
         g.axpy(y, u0, -1.0, name=tag + ".yu")
         # -- the lanes' update

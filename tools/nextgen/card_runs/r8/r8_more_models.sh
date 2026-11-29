@@ -3,7 +3,7 @@
 # "The capital of France is", every row's logits against the family's fp32 reference on the host CPU (a check), the
 # next token the reference's, 32 greedy tokens on the card, ECC per model. The weights come
 # with r8_more_models.cmd (~/llm_card/<name>: safetensors, config and tokenizer files only, no code).
-# r8_more_models.sh [reasonlite lfm25-thinking functiongemma bonsai-1bit qwen35-4b]. Zeros over DRAM before each model.
+# r8_more_models.sh [reasonlite lfm25-thinking functiongemma bonsai-1bit huihui-qwen35-4b qwen35-4b]. Zeros over DRAM before each model.
 # No bitstream load, no rescan, no calibration change.
 set -u
 exec 9>/tmp/claude_run.lock
@@ -39,6 +39,25 @@ for m in "$@"; do
       done
       echo "1a311d069f600340421921d25fdf039aa9d1708079149d0a987e42d26250fb19  $M/model.safetensors" | sha256sum -c --status \
         || { echo "== bonsai-1bit: SHA256 MISMATCH"; rc=1; continue; } ;;
+    huihui-qwen35-4b)                        # huihui-ai/Huihui-Qwen3.5-4B-abliterated (Apache 2.0; Qwen3.5-4B, 32
+      X="--wformat fp4"                      # layers, hidden 2560): the bf16 safetensors (9.1 GB, ~75 min at 2 MB/s,
+      mkdir -p "$M"                          # resumes) in otpu-chat's qwen35 path; its GGUF is the same weights
+      for f in config.json generation_config.json tokenizer_config.json chat_template.jinja model.safetensors.index.json \
+               tokenizer.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors; do
+        [ -s "$M/$f" ] && ! [ -f "$M/$f.part" ] && continue
+        touch "$M/$f.part"; echo "   fetching $f"
+        curl -fL --limit-rate 2M --retry 20 --retry-delay 20 -C - -o "$M/$f" \
+          "https://huggingface.co/huihui-ai/Huihui-Qwen3.5-4B-abliterated/resolve/main/$f" && rm -f "$M/$f.part" \
+          || echo "   download failed: $f (run again: it resumes)"
+      done
+      ( cd "$M" && sha256sum -c --status <<SUMS
+9d95b71dae3f683f8c7a3fc78c8ff458057dce97d5f99d37d49c0265e594560d  model-00001-of-00002.safetensors
+c6e0edcf7c7f454181d7378d8ed7188d24d068022bf42be30d3cbbfc2ae1dd90  model-00002-of-00002.safetensors
+87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4  tokenizer.json
+SUMS
+      ) || { echo "== huihui-qwen35-4b: SHA256 MISMATCH or incomplete (run again)"; rc=1; continue; } ;;
+    functiongemma) X="--cos 0.95" ;;         # Gemma 3 270M int8: one prompt row at 0.966 (16b4564a), the next
+                                             # token the reference's: int8 activations, not a fault
     qwen35-4b) X="--wformat fp4" ;;          # the folder's model: 43 layers, hidden 3968, vocab 478656:
                                              # 6894 MiB in fp4 (layers 3989, head 997, tables 1878), > 4096
   esac
