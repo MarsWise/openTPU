@@ -138,7 +138,16 @@ def main() -> int:
     ap.add_argument("--ref", action="store_true", help="compare with the float reference")
     ap.add_argument("--no-cache", action="store_true",
                     help="build and compile anew, keep nothing (else: resident.PlanCache)")
+    from opentpu import strict as ST
+    ST.add_args(ap)
     a = ap.parse_args()
+    PL = ST.Placement.from_args("kokoro_card", a)
+    PL.host("phonemes to ids (the phoneme table), the voice row", "text")
+    PL.host("graph A's durations rounded to integer frames (KG.round_durations)", "control",
+            "integer rounding of ~N scalars between the two graphs")
+    PL.host("seed value", "control")
+    if a.ref:
+        PL.host("float reference (--ref)", "check", "not part of the run")
     from safetensors.numpy import load_file
     from opentpu import kokoro_graph as KG
     from opentpu import resident as RG
@@ -290,9 +299,11 @@ def main() -> int:
         from opentpu.host import memcal
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+    print(PL.report(), flush=True)
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

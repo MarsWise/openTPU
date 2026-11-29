@@ -191,9 +191,12 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
         if new:
             t0 = time.time()
             if resident:
+                _PL.device("resident decode loop (token picked on the card)", new - 1)
                 toks = [got] + list(eng.generate_card(got, new - 1, stop_ids=[]))
                 how = "picked on the card (generate_card)"
             else:
+                _PL.host("greedy pick: argmax over the card's logits, a run a token", "pick",
+                         "this model has no resident decode loop with a device pick")
                 toks, cur = [got], got
                 for _ in range(new - 1):
                     cur = int(np.asarray(eng.step(cur)).reshape(-1).argmax())
@@ -213,7 +216,11 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
     return fails
 
 
+_PL = None                                  # the strict-FPGA placement record (main sets it)
+
+
 def main() -> int:
+    global _PL
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("kind", choices=["lfm3", "gguf", "maple", "ouro", "dory", "hf", "bonsai2"])
     ap.add_argument("path")
@@ -226,7 +233,12 @@ def main() -> int:
     ap.add_argument("--cos", type=float, default=0.995)
     ap.add_argument("--experts", type=int, help="a MoE's expert slots a layer (default: all)")
     ap.add_argument("--head-format", help="the LM head's format (default the image's)")
+    from opentpu import strict as ST
+    ST.add_args(ap)
     a = ap.parse_args()
+    _PL = ST.Placement.from_args("llm_card", a)
+    _PL.host("tokenizer / prompt ids", "text")
+    _PL.host("fp32 reference logits (a check)", "check", "not part of the run")
     if a.formats:
         os.environ["OTPU_FORMATS"] = a.formats
     spec, W, ids, reference, decode = {"lfm3": lfm3_model, "gguf": gguf_model,
@@ -255,9 +267,11 @@ def main() -> int:
     fails = run(name, spec, W, ids, reference, decode, cfg, backend, ecc, a.cap, a.new,
                 a.wformat, a.cos, out=lambda s: print(s, flush=True), experts=a.experts,
                 head_format=a.head_format)
+    print(_PL.report(), flush=True)
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

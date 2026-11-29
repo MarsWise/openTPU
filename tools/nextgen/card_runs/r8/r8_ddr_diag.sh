@@ -6,7 +6,7 @@
 # loadcal scans each lane's bitslip 0, -1, +1, -2, +2 (a lane calibrated two bit times along: ch1 lane 8).
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another claude run is in progress: not started"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another claude run is in progress: not started"; exit 75; }
 R=$HOME/openTPU_BitNET
 cd "$R" || exit 1
 git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \

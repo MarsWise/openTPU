@@ -5,7 +5,7 @@
 # One user of the card at a time (the runs' lock). No bitstream load, no rescan, no calibration.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
 R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python
 m=${1:-bitnet}; shift || true
 case "$m" in

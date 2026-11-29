@@ -384,6 +384,7 @@ def test_lcm_taesd_pipeline_on_the_isa():
     sd = Stub(W)
     out, seed_t, _ = S.build_txt2img(g, sd, [0] * 77, [0] * 77, h, w, steps, 1.0,
                                      sampler="lcm", decoder="taesd")
+    top_reuse = g.top
     assert sd.calls == ["clip"] + [f"s{s}c" for s in range(steps)]
     assert sum(1 for n, _, _ in g.ops if n.startswith("sd.noise")) == steps   # 1 + 3 steps
     img = g.image()
@@ -399,3 +400,35 @@ def test_lcm_taesd_pipeline_on_the_isa():
         ref = m.decode(torch.as_tensor(x, dtype=torch.float32).reshape(1, h, w, 4)
                        .permute(0, 3, 1, 2)).sample[0].permute(1, 2, 0).numpy()
     assert _cos(dev, ref) > 0.995, _cos(dev, ref)
+
+
+def test_arena_reuse_is_bit_exact_and_smaller():
+    """resident.reuse_arena (dense activation blocks recycled after their last op, bordered ones
+    never): the small UNet's eps is bit-identical on the ISA and the activations take fewer bytes."""
+    m = _tiny_unet()
+    W = {"unet." + k: v.detach().numpy() for k, v in m.state_dict().items()}
+    rng = np.random.default_rng(11)
+    x0 = rng.normal(size=(64, 4)).astype(np.float32)
+    ctx0 = rng.normal(size=(9, 64)).astype(np.float32)
+    trow = rng.normal(size=(1, 64)).astype(np.float32)
+
+    def run(reuse):
+        g = S.SDGraph(_cfg(1 << 28), 1 << 27)
+        sd = S.SD(W)
+        x, ctx, tr = g.tensor(64, 4), g.tensor(9, 64), g.tensor(1, 64)
+        eps = _unet_levels(sd, g, S._t2(x, 8, 8), tr, ctx, levels=2)
+        out = S._dt(eps)
+        sizes = (g.top, g.top)
+        if reuse:
+            sizes = RG.reuse_arena(g, 0, 0, pins=[x, ctx, tr, out])
+        img = g.image()
+        g.put(img, x, x0)
+        g.put(img, ctx, ctx0)
+        g.put(img, tr, trow)
+        img, _ = RG.run_isa(g.cfg, g.compile(), img)
+        return g.read(img, out), sizes
+    a, _ = run(False)
+    b, (before, after) = run(True)
+    assert np.array_equal(a, b)
+    assert after < before
+    print("arena", before, "->", after)

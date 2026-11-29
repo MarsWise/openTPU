@@ -7,7 +7,7 @@
 # No bitstream load, no rescan.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
 R=$HOME/openTPU_BitNET
 P=$HOME/hfref/bin/python            # (the .venv has no safetensors)
 FULL=$R/models/MiniCPM-V-4.7-35B-A3B-full; SLIM=$R/models/MiniCPM-V-4.7-35B-A3B
@@ -67,6 +67,20 @@ if [ $rc -ne 0 ] && [ -n "$hint" ]; then
   card scrub
   echo; echo "######## $(date +%H:%M:%S) MiniCPM-V 4.7 35B-A3B on the card (pool packed)"
   chat; rc=$?
+fi
+# REF=1: HF's own greedy reply to the same image and question (tools/minicpmv_hf.py: HF's processor, tower and language model,
+# the experts read lazily from the whole checkpoint, on the host CPU, bfloat16 when the host has under 14 GB: slow, ~an hour),
+# and the card's reply text compared with it (tools/ref_text_compare.py). A check, not part of the run; needs $FULL.
+if [ "${REF:-}" = 1 ] && [ $rc -eq 0 ]; then
+  if [ ! -f "$FULL/.copied" ]; then echo "== REF=1 needs the whole checkpoint $FULL (FULL_DONE=rm removed it?): REFERENCE NOT RUN"
+  else
+    dt=bfloat16; [ "$(free -g | awk 'NR==2{print $2}')" -ge 14 ] && dt=float32
+    echo; echo "######## $(date +%H:%M:%S) HF reference ($dt, lazy experts, host CPU)"
+    timeout 14400 "$P" tools/minicpmv_hf.py greedy "$FULL" /tmp/minicpmv_ref.json --image "$IMG" \
+      --prompt "${Q:-What is in this picture? Name the animal and the vehicles.}" -n 48 --max-slices ${SLICES:-1} --dtype $dt \
+      && "$P" -c "import json; print('   HF reply:', json.load(open('/tmp/minicpmv_ref.json'))['text'])" \
+      && "$P" tools/ref_text_compare.py /tmp/minicpmv_ref.json /tmp/minicpmv_chat.out || echo "== REFERENCE FAILED or did not match (see above)"
+  fi
 fi
 card after
 echo; echo "== $(date +%H:%M:%S) DONE rc $rc"

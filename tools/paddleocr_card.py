@@ -44,7 +44,15 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", choices=("board", "isa"), default="board")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("-n", type=int, default=64)
+    from opentpu import strict as ST
+    ST.add_args(ap)
     a = ap.parse_args(argv)
+    PL = ST.Placement.from_args("paddleocr_card", a)
+    PL.host("tokenizer", "text")
+    PL.host("image decode, patch rows, mRoPE positions, rows' move between images", "control")
+    PL.host("image resize and position-table interpolation (fp32 numerics)", "compute",
+            "no device preprocessing program yet")
+    PL.host("fp32 reference (P.ocr, vision_forward)", "check", "not part of the run")
     import tokenizers
     import torch
     from opentpu.llm import paddleocr_dev as PD
@@ -115,6 +123,8 @@ def main(argv=None) -> int:
             print(f"   ECC_DED during this image: NOT TRUSTED, stopped ({str(e).split(':')[0]})",
                   flush=True)
             fails += 1
+    PL.device("tower (27 layers), projector, decoder (18 layers)", 1)
+    print(PL.report(), flush=True)
     print(f"\nRESULT: {'PASS' if not fails else 'FAIL'} ({fails} of {len(inputs)} failed)", flush=True)
     return 1 if fails else 0
 
@@ -155,4 +165,5 @@ def _device(a, cfg, W, PD, tok, vb, db, memcal, patches, gh, gw, ref_rows, ref_i
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

@@ -28,8 +28,8 @@ def scan():
             if p.name == "__init__.py":
                 continue
             t = p.read_text(errors="replace")
-            strict = bool(re.search(r"strict[-_]fpga|FPGA_ONLY|strict_fpga", t, re.I))
-            report = bool(re.search(r"placement|where every operator ran|host operations", t, re.I))
+            strict = bool(re.search(r"strict[-_]fpga|FPGA_ONLY|strict_fpga|opentpu import strict", t, re.I))
+            report = bool(re.search(r"placement|where every operator ran|host operations|P\.report\(\)", t, re.I))
             rows.append((rel, strict, report, rel in EXEMPT))
     return rows
 

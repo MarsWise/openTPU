@@ -163,16 +163,19 @@ class Graph:
         self.consts: list[tuple[int, np.ndarray]] = []
         self.ops: list[tuple[str, object, dict]] = []     # (name, kernel, bound args)
         self.progs: list = []
+        self.blocks: list[list] = []        # [addr, nbytes, dense] of every activation allocation
 
     # ---- memory
     def alloc(self, nbytes: int) -> int:
         a = -(-self.top // ALIGN) * ALIGN
         self.top = a + nbytes
+        self.blocks.append([a, nbytes, False])
         return a
 
     def tensor(self, L: int, C: int, pad: int = 0) -> DT:
         t = DT(0, L, C, pad)
         t.addr = self.alloc(t.nbytes + 4 * C)          # (a row of slack)
+        self.blocks[-1][2] = pad == 0                   # (dense: every word a producer writes)
         return t
 
     def const(self, a: np.ndarray) -> int:
@@ -343,6 +346,136 @@ class Graph:
                                       f"{self.cfg.IMEM_WORDS // 8}")
             out.append((name, prog))
         return out
+
+
+def reuse_arena(g, at: int, lo: int, pins=(), nb: int = 0) -> tuple[int, int]:
+    """Liveness-based reuse of the activation blocks ops g.ops[at:] use (the blocks allocated at or
+    above `lo`): a dense block (every word written by its producer before it is read: no border,
+    no pad, no tail) is placed where its first op needs it and its space goes back to a free list
+    after its last op, so the next block that fits takes it. A bordered / padded block (its zero
+    border is the arena's, never written) is never recycled and never placed over a dense one:
+    those are bump-placed above every dense block's space, in first-use order. The ops run in
+    order, one program after another; an op's outputs are placed before its dead inputs are
+    freed, so an op never reads and writes the same words. `pins`: DT / T2 objects the caller
+    reads after the run (their address follows the block). `nb`: the blocks g.blocks[nb:] are this
+    slice's (earlier slices reused the same addresses). Rewrites the ops' Tensor / QTensor
+    arguments in place. -> (bytes used before, after)."""
+    import bisect
+    import dataclasses
+    from .compiler import Affine
+    blocks = sorted((b for b in g.blocks[nb:] if b[0] >= lo), key=lambda b: b[0])
+    starts = [b[0] for b in blocks]
+    before = (max((b[0] + b[1] for b in blocks), default=lo) - lo)
+
+    def block_of(addr: int):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and blocks[i][0] <= addr < blocks[i][0] + blocks[i][1]:
+            return i
+        return None
+
+    def walk(v, out):                        # every Tensor / QTensor inside an argument
+        if isinstance(v, (Tensor, QTensor)):
+            out.append(v)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x, out)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x, out)
+    first, last, refs = {}, {}, []
+    for k, (_, _, args) in enumerate(g.ops[at:]):
+        ts = []
+        walk(args, ts)
+        refs.append(ts)
+        for t in ts:
+            a = t.base if isinstance(t, Tensor) else t.data
+            for addr in ([a] if not isinstance(t, QTensor) else [a] + ([t.scale] if t.scale is not None else [])):
+                b = block_of(Affine.of(addr).const)
+                if b is not None:
+                    first.setdefault(b, k)
+                    last[b] = k
+    pinned = set()
+    for p in pins:
+        b = block_of(p.addr)
+        if b is not None:
+            pinned.add(b)
+    free: list[list[int]] = []               # [addr, size], sorted
+    new = {}
+    dense_top = lo
+    plan = []                                # (op k, blocks to place, blocks to free after)
+    place_at, free_at = {}, {}
+    for b, k in first.items():
+        place_at.setdefault(k, []).append(b)
+        if blocks[b][2] and b not in pinned:
+            free_at.setdefault(last[b], []).append(b)
+    # pass 1: dense blocks (first fit in the free list, else a new top); borders later
+    dense_new = {}
+    for k in range(len(refs)):
+        for b in sorted(place_at.get(k, ())):
+            if not blocks[b][2] or b in pinned:
+                continue
+            size = -(-blocks[b][1] // ALIGN) * ALIGN
+            for f in free:
+                if f[1] >= size:
+                    dense_new[b] = f[0]
+                    f[0] += size
+                    f[1] -= size
+                    break
+            else:
+                dense_new[b] = dense_top
+                dense_top += size
+            if free and free[0][1] == 0:
+                pass
+        for b in free_at.get(k, ()):
+            size = -(-blocks[b][1] // ALIGN) * ALIGN
+            free.append([dense_new[b], size])
+            free.sort()
+            m = [free[0]]
+            for f in free[1:]:
+                if m[-1][0] + m[-1][1] == f[0]:
+                    m[-1][1] += f[1]
+                else:
+                    m.append(f)
+            free[:] = [f for f in m if f[1] > 0]
+    top = dense_top
+    new.update(dense_new)
+    for b in sorted(first, key=lambda b: first[b]):      # the rest, above the dense space
+        if b in new:
+            continue
+        new[b] = top
+        top += -(-blocks[b][1] // ALIGN) * ALIGN
+    unused = [b for b in range(len(blocks)) if b not in first and b not in pinned]
+    shift = {b: new[b] - blocks[b][0] for b in new}
+
+    def moved(addr):
+        a = Affine.of(addr)
+        b = block_of(a.const)
+        return addr if b is None or b not in shift else Affine(a.const + shift[b], a.terms)
+    for _, _, args in g.ops[at:]:
+        for key, v in list(args.items()):
+            args[key] = _remap(v, moved)
+    for p in pins:
+        b = block_of(p.addr)
+        if b is not None and b in shift:
+            p.addr += shift[b]
+    g.top = top
+    return before, top - lo
+
+
+def _remap(v, moved):
+    import dataclasses
+    if isinstance(v, Tensor):
+        return dataclasses.replace(v, base=moved(v.base))
+    if isinstance(v, QTensor):
+        return dataclasses.replace(v, data=moved(v.data),
+                                   scale=None if v.scale is None else moved(v.scale))
+    if isinstance(v, list):
+        return [_remap(x, moved) for x in v]
+    if isinstance(v, tuple):
+        return tuple(_remap(x, moved) for x in v)
+    if isinstance(v, dict):
+        return {k: _remap(x, moved) for k, x in v.items()}
+    return v
 
 
 def run_isa(cfg, progs, img: np.ndarray) -> tuple[np.ndarray, int]:
@@ -917,6 +1050,7 @@ def _graph_2d_ops():
     def tensor2(self, H, W, C, border=0, tail=0) -> T2:
         t = T2(0, H, W, C, border, tail)
         t.addr = self.alloc(t.nbytes + 4 * C)
+        self.blocks[-1][2] = border == 0 and tail == 0
         return t
 
     def conv2d(self, x: T2, w: np.ndarray, b, stride: int, pad: int, name="conv2d") -> T2:

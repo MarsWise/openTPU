@@ -54,7 +54,13 @@ def main() -> int:
     ap.add_argument("--cq", action="store_true", help="the CACT CQ4 export (DIR/cq4) as TMM CQ4")
     ap.add_argument("--compile-each", action="store_true",
                     help="a program a token (the token and position compile-time values)")
+    from opentpu import strict as ST
+    ST.add_args(ap)
     a = ap.parse_args()
+    PL = ST.Placement.from_args("needle_card", a)
+    PL.host("prompt token ids (pre-tokenized in the tool)", "text")
+    PL.host("token and position run arguments", "control")
+    PL.host("fp32 reference and ISA simulator comparisons", "check", "not part of the run")
 
     from opentpu.llm import needle as N
     from opentpu.llm import needle_dev as ND
@@ -116,19 +122,27 @@ def main() -> int:
                     f"{'ISA' if a.isa else 'card'} == ISA bit for bit", f"encoder {t_enc:.1f} s")
         check(min(cos) > 0.999, f"{name}: the logits' cosine to the fp32 reference",
               ", ".join(f"{c:.6f}" for c in cos))
+        PL.device("encoder + decoder programs", 1)
+        host_pick = not PL.forbids("pick")
+        if not host_pick:
+            print("item 2 (host argmax over the card's logits) SKIPPED: --strict-fpga refuses a host "
+                  "pick; item 4 picks on the device", flush=True)
+        else:
+            PL.host("greedy pick: argmax over the card's logits (item 2)", "pick")
         out, lg, t0 = [], g, time.time()
-        while len(out) < 64:
+        while host_pick and len(out) < 64:
             t = int(lg.argmax())
             out.append(t)
             if t == N.EOS:
                 break
             lg = dev.step(t)
-        dt = time.time() - t0
-        isa = ND.Engine(W, cfg, cq=cq).generate(IDS)
-        check(out == isa, f"{name}: the greedy decode == the ISA's", f"{len(out)} tokens, "
-              f"{max(len(out) - 1, 1) / dt:.2f} tok/s with the host's argmax")
-        check(out == WANT, f"{name}: the README's tool call, token for token",
-              "" if out == WANT else f"got {out}")
+        if host_pick:
+            dt = time.time() - t0
+            isa = ND.Engine(W, cfg, cq=cq).generate(IDS)
+            check(out == isa, f"{name}: the greedy decode == the ISA's", f"{len(out)} tokens, "
+                  f"{max(len(out) - 1, 1) / dt:.2f} tok/s with the host's argmax")
+            check(out == WANT, f"{name}: the README's tool call, token for token",
+                  "" if out == WANT else f"got {out}")
         dev2 = dev                                # the same card: its KV areas start over
         dev2.T, dev2.pos = 0, 0
         t0 = time.time()
@@ -137,6 +151,7 @@ def main() -> int:
         check(got == WANT, f"{name}: every token picked on the device (ARGMAX; the host reads "
               f"the id, computes nothing) == the README's", f"{len(got)} tokens in {dt:.1f} s "
               f"with the encoder" if got == WANT else f"got {got}")
+        PL.device("device-picked decode (ARGMAX program a token)", len(got))
         if ecc is not None:
             e1 = ecc()
             check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)",
@@ -145,9 +160,11 @@ def main() -> int:
         close = getattr(getattr(dev, "backend", None), "close", None)
         if close is not None:
             close()
+    print(PL.report(), flush=True)
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

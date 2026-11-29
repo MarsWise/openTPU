@@ -8,7 +8,7 @@
 # No bitstream load, no rescan; writes only ~/otpu-cache.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another claude run is in progress: not started"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another claude run is in progress: not started"; exit 75; }
 R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python
 cd "$R" || exit 1
 git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \

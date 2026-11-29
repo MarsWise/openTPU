@@ -6,7 +6,7 @@
 # no rescan. Not during another run. TRIALS=base,nom120 to run a subset.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
 R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python
 cd "$R" || exit 1
 git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \

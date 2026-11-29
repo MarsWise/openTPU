@@ -596,7 +596,7 @@ def _layout(ops, lo: int = 0) -> tuple:
 
 
 def build_txt2img(g, sd: SD, ids_c, ids_u, h: int, w: int, steps: int, gs: float = 7.5,
-                  sampler: str = "ddim", decoder: str = "vae"):
+                  sampler: str = "ddim", decoder: str = "vae", reuse: bool = True):
     """The whole pipeline on one Graph: the CLIP states, the initial latent from the seed (VOP
     RAND), the sampler's steps, the decoder.
     sampler "ddim": DDIM with classifier-free guidance (two UNet evaluations a step);
@@ -604,6 +604,9 @@ def build_txt2img(g, sd: SD, ids_c, ids_u, h: int, w: int, steps: int, gs: float
     step when gs <= 1 (no guidance, as diffusers' pipeline then runs it), two when gs > 1; the
     noise of each step but the last drawn on the device (key 2 + step).
     decoder "vae": the KL VAE's decoder; "taesd": AutoencoderTiny's.
+    reuse: each UNet evaluation's and the decoder's dense activation blocks share space by
+    liveness (resident.reuse_arena: bit-identical results, far fewer bytes; False: every block
+    its own, the arena's old layout).
     -> (image T2 [8h, 8w, 3] in [-1, 1] before clamping, the seed tensor, the latent)."""
     if sampler not in ("ddim", "lcm") or decoder not in ("vae", "taesd"):
         raise ValueError(f"sampler {sampler!r} / decoder {decoder!r}")
@@ -640,9 +643,11 @@ def build_txt2img(g, sd: SD, ids_c, ids_u, h: int, w: int, steps: int, gs: float
         evals = ((ctx_c, ec_keep, "c"),) + (((ctx_u, eu_keep, "u"),) if guided else ())
         for ctx, keep, tag in evals:
             g.top = arena                               # every evaluation's activations reuse it
-            at = len(g.ops)
+            at, nb = len(g.ops), len(g.blocks)
             e = sd.unet(g, _t2(xin, h, w), trs[s], ctx, tag=f"s{s}{tag}")
             g.copy(_dt(e), keep, name=f"s{s}{tag}.keep")
+            if reuse:
+                RG.reuse_arena(g, at, arena, nb=nb)
             sig = _layout(g.ops[at:], arena)
             # (stale: the previous evaluation's). An evaluation with the previous one's layout
             # (every op the same kernel on the same addresses: the UNet's 2 x steps) writes
@@ -673,8 +678,10 @@ def build_txt2img(g, sd: SD, ids_c, ids_u, h: int, w: int, steps: int, gs: float
             **(dict(c=float(c)) if c else {}))
     x = lat[len(sched) % 2]
     g.top = arena
-    at = len(g.ops)
+    at, nb = len(g.ops), len(g.blocks)
     img = sd.vae_decode(g, _t2(x, h, w)) if decoder == "vae" else sd.taesd_decode(g, _t2(x, h, w))
+    if reuse:
+        RG.reuse_arena(g, at, arena, pins=[img], nb=nb)
     zero_region(g, arena, max(used), at, f"{decoder}.zero")
     return img, seed, x
 

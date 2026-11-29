@@ -1,0 +1,187 @@
+"""YOLO26n (HF export, opset 18, end-to-end head: 300 queries, no NMS) with every convolution on the
+card, COCO val2017 mAP and a per-image comparison with onnxruntime.
+
+    python tools/yolo26_card.py MODEL.onnx COCO_DIR [--backend onnx|numpy|isa|board] [--limit N]
+        [--dev /dev/xdma0] [--out dets.json] [--ref-backend onnx]
+
+COCO_DIR: val2017/ and annotations/instances_val2017.json. Preprocessing: letterbox to 640 (pad 114,
+RGB, / 255); output: logits [300, 80] (pre-sigmoid), boxes [300, 4] normalized xyxy; score
+sigmoid(max logit), class argmax, conf 0.001.
+
+backend board / isa: opentpu/onnx_device.py: each Conv (MXU conv2d, VPU depthwise2d, SiLU fused)
+is one launch (int8 weights, int8 activation rows); EVERYTHING ELSE runs on the host (numpy
+interpreter): Concat / Slice / Split / Reshape / Transpose / MaxPool / Resize / Add / MatMul /
+Softmax / the head. The placement report says so with the device's multiply-add share; this is not
+a fully FPGA-accelerated model, and --strict-fpga refuses to run it for that reason.
+onnx / numpy: the float references (onnxruntime / onnx_cnn's interpreter).
+
+Per image vs onnxruntime: cosine of the logits, max |box diff| (pixels, over the reference's
+detections above 0.25), the share of those matched by a device detection (same class, IoU > 0.5).
+Then COCOeval (bbox) for the reference and the backend. Prints CHECK lines; ECC before / after on
+the card. No bitstream load, no rescan.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def letterbox(path, size=640):
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    r = min(size / im.height, size / im.width)
+    im2 = im.resize((int(round(im.width * r)), int(round(im.height * r))), Image.BILINEAR)
+    out = np.full((size, size, 3), 114, np.float32)
+    a = np.asarray(im2, np.float32)
+    out[:a.shape[0], :a.shape[1]] = a
+    return np.ascontiguousarray((out / 255.0).transpose(2, 0, 1))[None], r
+
+
+def decode(logits, boxes, size=640, conf=0.001):
+    """[300, 80] logits, [300, 4] normalized xyxy -> [(x0, y0, x1, y1, score, class)] in letterbox px."""
+    p = 1.0 / (1.0 + np.exp(-np.clip(logits, -60, 60)))
+    cls = p.argmax(1)
+    sc = p[np.arange(len(p)), cls]
+    k = sc >= conf
+    b = boxes[k] * size
+    return [(*b[i], float(sc[k][i]), int(cls[k][i])) for i in range(len(b))]
+
+
+def iou(a, b):
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    i = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i
+    return i / u if u > 0 else 0.0
+
+
+def compare(ref, dev, thr=0.25):
+    """(share of the reference's detections above thr matched by a device one, max box diff px)."""
+    rr = [d for d in ref if d[4] >= thr]
+    dd = [d for d in dev if d[4] >= thr * 0.5]
+    hit, worst = 0, 0.0
+    for r in rr:
+        best = max((iou(r, d) for d in dd if d[5] == r[5]), default=0.0)
+        if best > 0.5:
+            hit += 1
+            m = max((d for d in dd if d[5] == r[5]), key=lambda d: iou(r, d))
+            worst = max(worst, max(abs(np.array(r[:4]) - np.array(m[:4]))))
+    return (hit / len(rr) if rr else 1.0), worst, len(rr)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("model")
+    ap.add_argument("coco")
+    ap.add_argument("--backend", default="board", choices=("onnx", "numpy", "isa", "board"))
+    ap.add_argument("--limit", type=int, default=20)
+    ap.add_argument("--dev", default="/dev/xdma0")
+    ap.add_argument("--out")
+    from opentpu import strict as ST
+    ST.add_args(ap)
+    a = ap.parse_args()
+    from opentpu import onnx_cnn as O
+    from opentpu import onnx_device as OD
+    import onnxruntime as ort
+    PL = ST.Placement.from_args("yolo26_card", a)
+    fails = 0
+
+    def check(ok, what, detail=""):
+        nonlocal fails
+        print(f"CHECK {'PASS' if ok else 'FAIL'}: {what}" + (f" ({detail})" if detail else ""),
+              flush=True)
+        fails += 0 if ok else 1
+
+    g = O.load(a.model)
+    sess = ort.InferenceSession(a.model, providers=["CPUExecutionProvider"])
+    board = dr = ecc0 = None
+    if a.backend in ("isa", "board"):
+        if a.backend == "isa":
+            from opentpu.isasim import lean_config
+            cfg = lean_config()
+        else:
+            from opentpu.host import memcal
+            from opentpu.host.board import Board, XdmaTransport, device_config
+            board = Board(XdmaTransport(a.dev), check=False)
+            info = board.info()
+            cfg = device_config(info)
+            ecc0 = memcal.ecc(board.t)
+            print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
+        dr = OD.DeviceRun(g, OD.Launcher(cfg, board))
+        dr.placement(PL)                                # --strict-fpga: refused here, before any run
+        hooks = dr.hooks()
+    else:
+        PL.host(f"the whole graph ({a.backend}, float reference)", "check", "no device involved")
+        hooks = None
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+    gt = COCO(f"{a.coco}/annotations/instances_val2017.json")
+    cats = sorted(gt.getCatIds())
+    ids = sorted(gt.getImgIds())[:a.limit]
+    dets_ref, dets_dev, cosl, hits, worst = [], [], [], [], 0.0
+    t0 = time.time()
+    for i, iid in enumerate(ids):
+        info = gt.loadImgs(iid)[0]
+        x, r = letterbox(f"{a.coco}/val2017/{info['file_name']}")
+        lr, br = sess.run(None, {g.inputs[0]: x})
+        if a.backend == "onnx":
+            ld, bd = lr, br
+        else:
+            out = O.run(g, x, hooks=hooks)
+            ld, bd = out[g.outputs[0]], out[g.outputs[1]]
+        dref, ddev = decode(lr[0], br[0]), decode(ld[0], bd[0])
+        cosl.append(float((lr * ld).sum() / np.linalg.norm(lr) / np.linalg.norm(ld)))
+        h, w_, n_ = compare(dref, ddev)
+        hits.append(h)
+        worst = max(worst, w_)
+        for lst, d in ((dets_ref, dref), (dets_dev, ddev)):
+            for x0, y0, x1, y1, s, c in d:
+                lst.append({"image_id": iid, "category_id": cats[c], "score": s,
+                            "bbox": [x0 / r, y0 / r, (x1 - x0) / r, (y1 - y0) / r]})
+        print(f"{i + 1}/{len(ids)} {info['file_name']}: logits cosine {cosl[-1]:.5f}, "
+              f"detections matched {h:.2f} of {n_}, max box diff {w_:.1f} px, "
+              f"{(time.time() - t0) / (i + 1):.1f} s/image", flush=True)
+    if a.out:
+        json.dump({"ref": dets_ref, "dev": dets_dev}, open(a.out, "w"))
+    maps = {}
+    for name, dets in (("onnxruntime", dets_ref), (a.backend, dets_dev)):
+        if not dets:
+            maps[name] = (0.0, 0.0)
+            continue
+        ev = COCOeval(gt, gt.loadRes(dets), "bbox")
+        ev.params.imgIds = ids
+        ev.evaluate(); ev.accumulate(); ev.summarize()
+        maps[name] = (float(ev.stats[0]), float(ev.stats[1]))
+    print(f"RESULT yolo26n images={len(ids)} onnxruntime mAP50-95={maps['onnxruntime'][0]:.4f} "
+          f"mAP50={maps['onnxruntime'][1]:.4f}; {a.backend} mAP50-95={maps[a.backend][0]:.4f} "
+          f"mAP50={maps[a.backend][1]:.4f}", flush=True)
+    check(min(cosl) > 0.99, "the logits' cosine to onnxruntime's (every image) > 0.99", f"min {min(cosl):.5f}")
+    check(float(np.mean(hits)) > 0.9, "the reference's detections above 0.25 found by the backend (mean) > 0.9",
+          f"{np.mean(hits):.3f}, max box diff {worst:.1f} px")
+    if a.backend != "onnx":
+        check(maps[a.backend][0] >= 0.9 * maps["onnxruntime"][0],
+              "mAP50-95 within 10 % of onnxruntime's", f"{maps[a.backend][0]:.4f} vs {maps['onnxruntime'][0]:.4f}")
+    if dr is not None:
+        share = dr.device_macs / max(dr.total_macs * len(ids), 1)
+        print(f"device: {dr.L.programs} launches, {dr.device_macs / len(ids) / 1e9:.2f} of "
+              f"{dr.total_macs / 1e9:.2f} GMAC a frame in convolutions on the card ({share:.0%}); "
+              f"device cycles {dr.L.cycles}", flush=True)
+    if board is not None:
+        e1 = memcal.ecc(board.t)
+        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+    print(PL.report(), flush=True)
+    print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

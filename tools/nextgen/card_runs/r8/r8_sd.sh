@@ -7,7 +7,7 @@
 # 2 MB/s, sha256 pinned. Zeros over DRAM first; ECC before / after. No bitstream load, no rescan, no calibration change.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
 R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python; S=$HOME/llm_card/sd15
 L=$HOME/llm_card/lcm-lora-sdv1-5; T=$HOME/llm_card/taesd
 cd "$R" || exit 1
@@ -47,6 +47,17 @@ fi
 # the host's Python is 3.10: diffusers 0.41.0, the last for it (0.42+ need 3.11); --no-deps: the environment's other packages stay as they are)
 "$P" -c "import diffusers" 2>/dev/null || { echo "   installing diffusers 0.41.0 into $P's environment (the --ref check)";
   "${P%/python}/pip" install -q --no-deps "diffusers==0.41.0" || echo "   (diffusers install failed: no --ref check)"; }
+# a module diffusers needs and the environment lacks: installed on its own (--no-deps), at most 6 rounds
+for _ in 1 2 3 4 5 6; do
+  e=$("$P" -c "import diffusers" 2>&1 | tail -1)
+  case "$e" in
+    *"No module named"*) m=$(echo "$e" | sed -n "s/.*No module named '\([A-Za-z0-9_]*\).*/\1/p"); pk=$m
+      case "$m" in PIL) pk=Pillow;; yaml) pk=pyyaml;; esac
+      echo "   diffusers needs $m: installing $pk (no deps)"; "${P%/python}/pip" install -q --no-deps "$pk" || break;;
+    "") break;;
+    *) break;;
+  esac
+done
 "$P" -c "import diffusers" 2>&1 | tail -2 | sed 's/^/   diffusers import: /'
 "$R/.venv/bin/python" -c "
 from opentpu.host.board import Board, XdmaTransport

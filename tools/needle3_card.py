@@ -122,7 +122,16 @@ def main() -> int:
     ap.add_argument("--cos", type=float, default=0.99)
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--ids", help="the prompt's ids, comma-separated (without sentencepiece)")
+    from opentpu import strict as ST
+    ST.add_args(ap)
     a = ap.parse_args()
+    PL = ST.Placement.from_args("needle3_card", a)
+    PL.host("SentencePiece tokenizer", "text")
+    PL.host("engram table indices: 32-bit hash of the ids (integer xor / multiply, no VPU op)",
+            "control", "scalar integer hashing per token")
+    if a.new and not a.isa:
+        PL.host("greedy pick: argmax over the card's logits row", "pick",
+                "no device ARGMAX program in this graph yet")
     from opentpu import needle3_graph as G
     from opentpu import resident as RG
     from opentpu.compiler import Tensor
@@ -235,9 +244,12 @@ def main() -> int:
                   f"equal up to {first} of {len(rt)}; reference {sp.Decode([t for t in rt if t not in (EOS, IM_END)])!r}")
         e1 = memcal.ecc(board.t)
         check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)", f"{e0} -> {e1}")
+    PL.device("graph programs (the whole T_max chain)", 1)
+    print(PL.report(), flush=True)
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

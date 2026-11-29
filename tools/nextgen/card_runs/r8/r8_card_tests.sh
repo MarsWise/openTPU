@@ -18,7 +18,7 @@
 set -u
 set -o pipefail
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another claude run is in progress: not started"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another claude run is in progress: not started"; exit 75; }
 R=$HOME/openTPU_BitNET; MD=$R/models/bitnet-b1.58-2B-4T; V=$HOME/vllmenv312; LV=$HOME/lrenv312
 H=$HOME/hfref/bin/python; Y=$HOME/yolox_ref; BM=$R/models/Ternary-Bonsai-2-4B-mlx-2bit
 TS=$(date +%Y%m%d-%H%M%S); OUT=$R/runs/r8-card-$TS; mkdir -p "$OUT"

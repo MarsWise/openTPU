@@ -160,9 +160,14 @@ def main() -> int:
                     help="on the card: each program run on its own, cycles by op family")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--ref", action="store_true")
+    ap.add_argument("--no-arena-reuse", action="store_true",
+                    help="every activation its own bytes (the old layout; 1.9 GiB at 512 px)")
     ap.add_argument("--no-cache", action="store_true",
                     help="build and compile anew, keep nothing (else: resident.PlanCache)")
+    from opentpu import strict as ST
+    ST.add_args(ap)
     a = ap.parse_args()
+    P = ST.Placement.from_args("sd_card", a)
     sampler = "lcm" if a.lcm_lora else "ddim"
     decoder = "taesd" if a.taesd else "vae"
     if a.steps is None:
@@ -195,6 +200,9 @@ def main() -> int:
     tok = CLIPTokenizer(str(U / "tokenizer/vocab.json"), str(U / "tokenizer/merges.txt"))
     ids_c = tok(a.prompt, padding="max_length", max_length=77, truncation=True).input_ids
     ids_u = tok("", padding="max_length", max_length=77).input_ids
+    P.host("CLIP BPE tokenizer (prompt, empty prompt)", "text")
+    P.host("DDIM / LCM schedule constants (scalars)", "control", "alphas, c_skip / c_out per step")
+    P.host("seed value written to the device", "control")
     h = w = a.size // 8
     ecc0 = None
     if a.isa:
@@ -216,7 +224,7 @@ def main() -> int:
     if board is not None and not a.profile and not a.no_cache:
         from opentpu.target import arch_hash
         cache = RG.PlanCache("sd15")
-        key = cache.key("txt2img", 3, arch_hash(cfg), info.get("build_id"), cfg.DRAM_BYTES,
+        key = cache.key("txt2img", 4, not a.no_arena_reuse, arch_hash(cfg), info.get("build_id"), cfg.DRAM_BYTES,
                         a.size, a.steps, a.guidance, sampler, decoder,
                         RG.files_id(U / "text_encoder/model.fp16.safetensors", *unet,
                                     U / "vae/diffusion_pytorch_model.fp16.safetensors",
@@ -234,7 +242,8 @@ def main() -> int:
         g = S.SDGraph(cfg, 3 << 29 if a.size <= 256 else 1 << 31)
         sd = S.SD(W)
         img_t, seed_t, _ = S.build_txt2img(g, sd, ids_c, ids_u, h, w, a.steps, a.guidance,
-                                           sampler=sampler, decoder=decoder)
+                                           sampler=sampler, decoder=decoder,
+                                           reuse=not a.no_arena_reuse)
         print(f"{len(g.ops)} ops ({evals} UNet evaluations), built in {time.time() - t0:.0f} s; "
               f"activations {g.top / 2**20:.0f} MiB, weights {(g.ctop - g.cbase) / 2**20:.0f} MiB",
               flush=True)
@@ -309,11 +318,14 @@ def main() -> int:
         raw = board.read(t_.addr, 4 * t_.H * t_.W * t_.C).view(np.float32)
         out = raw.reshape(t_.H * t_.W, t_.C)
     wall = time.time() - t0
+    P.device("programs (CLIP, VRAND noise, UNet, sampler steps, decoder)", len(ops))
+    P.host("image read back, PNG written", "io")
     im = out.reshape(a.size, a.size, 3)
     to_png(a.out, im)
     check(bool(np.isfinite(im).all()) and float(im.std()) > 0.05,
           f"a {a.size} px image, finite and not flat", f"{a.out}; {st}; wall {wall:.0f} s")
     if a.ref:
+        P.host("diffusers fp32 reference (--ref)", "check", "not part of the run")
         try:
             import diffusers  # noqa: F401
         except ImportError as e:
@@ -340,9 +352,13 @@ def main() -> int:
         from opentpu.host import memcal
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+    print(P.report(), flush=True)
+    bad = P.refused()
+    check(not bad, "strict FPGA placement: nothing refused by the mode", f"mode {P.level or 'off'}")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

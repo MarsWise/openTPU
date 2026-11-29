@@ -6,7 +6,7 @@
 # packed once by the commands otpu-chat prints when it is missing (4 workers). No bitstream load, no rescan.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
 R=$HOME/openTPU_BitNET; M=$R/models/LFM2.5-8B-A1B
 # the reference environment: the .venv has no safetensors (2026-11-29: otpu-chat stopped at LazyWeights)
 P=$HOME/hfref/bin/python
