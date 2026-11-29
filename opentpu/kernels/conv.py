@@ -142,10 +142,12 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
                             out=rows[0:1, 0:c1 - c0])
                 patches = (rows.windows(0, 0, n, stride * Cin, Kp) if one else
                            rows.windows(kh, ow0 * stride * Cin, n, stride * Cin, Kp))
-                q = ol.quantize(patches)
+                q = None                       # the last kernel row's operand freed before the
+                q = ol.quantize(patches)       # next is allocated (ACT RAM holds one, not two)
                 ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
                 if wlo is not None:
                     ol.dot(q, wlo[:, kh * Kp:(kh + 1) * Kp], acc=yt)
+            q = None
             if f is not None:
                 yt.set(f(yt))
             if res is not None:

@@ -214,3 +214,16 @@ def test_conv2d_one_kernel_row_rtl(have_verilator):
     ri = run(comp, [i.copy() for i in imgs], "isa")
     rr = run(comp, [i.copy() for i in imgs], "rtl")
     assert_same_state(ri, rr)
+
+
+def test_conv2d_kernel_row_operand_freed_before_the_next():
+    """A kernel row's quantized patches of more than half of ACT RAM (SD's 2560-channel
+    concatenations at 512 px: K 7680 = 60 of 64 blocks): the previous row's operand is freed
+    before the next is allocated, else 'ACT RAM full' (both live at once)."""
+    cfg = Config(S=1, D=32, MCOLS=4, ACT_ROWS=16, ACT_BLOCKS=16)
+    rng = np.random.default_rng(21)
+    x, w, b, args = case(rng, 5, 6, 128, 8, 3, 1, 1, cfg.D)     # Kp 384 = 12 of 16 blocks
+    args["roll"] = False
+    comp, imgs = compile_kernel(C.conv2d, cfg, **args)
+    got = run(comp, imgs, "isa").outputs["y"]
+    assert rel(got, C.reference(x, w, b, 1, 1)) < 0.02
