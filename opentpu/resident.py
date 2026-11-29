@@ -1393,6 +1393,30 @@ def copies_k(src, dst, moves: tuple, width: int):
         ol.store(dst[dr:dr + 1, dc:dc + width], t)
 
 
+@ol.jit
+def argmax_rows_k(x, y, rows: tuple):
+    """y[r] = (max of row r of x, the index of its first maximum) as fp32, for the rows listed: the
+    greedy pick of a logits matrix on the device (the host reads two words instead of a row). One
+    row at a time, so a row of up to ~64K columns fits the TMEM."""
+    for r in rows:
+        t = ol.load(x[r:r + 1, :])
+        ol.store(y[r:r + 1, :], ol.current().argmax(t))
+
+
+def _argmax_rows():
+    def argmax_rows(self, x: DT, name: str = "argmax", per_prog: int = 64) -> DT:
+        """Per row of x the (max, id) pair, fp32 [L, 2]. Ids are exact below 2**24 (the vocabularies here)."""
+        y = self.tensor(x.L, 2)
+        for i in range(0, x.L, per_prog):
+            self.op(f"{name}.{i // per_prog}", argmax_rows_k, x=x.rows(), y=y.rows(),
+                    rows=tuple(range(i, min(i + per_prog, x.L))))
+        return y
+    Graph.argmax_rows = argmax_rows
+
+
+_argmax_rows()
+
+
 def _copy_rows():
     def copy_rows(self, src: Tensor, dst: Tensor, moves, width: int, per_prog: int = 1500,
                   name="copies"):

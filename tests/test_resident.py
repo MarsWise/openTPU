@@ -732,3 +732,22 @@ def test_plan_cache_and_sparse_image(tmp_path, monkeypatch):
     assert p.parts == ["parts"] and p.at == 4096 and not p.written and p.stats["prepare_s"] == 0
     monkeypatch.setenv("OTPU_PLAN_CACHE", "off")
     assert RG.PlanCache("t").load(keys[2]) is None
+
+
+def test_argmax_rows_on_the_device_matches_numpy_with_first_index_ties():
+    from opentpu import resident as RG
+    from opentpu.isasim import lean_config
+    cfg = lean_config(DRAM_BYTES=1 << 26)
+    rng = np.random.default_rng(1)
+    L, C = 5, 1000
+    X = rng.standard_normal((L, C)).astype(np.float32)
+    X[2, [10, 500]] = 9.0                      # a tie: the first id wins, as np.argmax
+    g = RG.Graph(cfg)
+    x = g.tensor(L, C)
+    y = g.argmax_rows(x)
+    img = g.image()
+    g.put(img, x, X)
+    img, _ = RG.run_isa(cfg, g.compile(), img)
+    r = g.read(img, y)
+    assert [int(v) for v in r[:, 1]] == [int(v) for v in X.argmax(axis=1)]
+    np.testing.assert_array_equal(r[:, 0], X.max(axis=1))

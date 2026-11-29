@@ -29,3 +29,7 @@ duration rounding, image decode) is real and documented in their docs, but no fl
 operator into an error. Closing this means giving each graph builder (`RG.Graph`) a per-op
 placement record (every op is a card program already: the gaps are the host steps between programs).
 Not done. The UNet buffer reuse (liveness-based aliasing in `RG.Graph`, 1.9 GiB at 512 px) is not done either.
+
+
+## 2026-11-29 late: needle3 pick on the device
+`tools/needle3_card.py` now declares the greedy pick as a device step (ARGMAX per logits row, `Graph.argmax_rows`); the engram index hash and the tokenizer stay on the host. `llm_card` (models without a resident decode loop) still picks on the host and says so.

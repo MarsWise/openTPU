@@ -8,7 +8,7 @@ model operation on the device (opentpu/needle3_graph.py), against the fp32 refer
 The graph covers T_max positions (the prompt + --new, rounded up to 16) once: logits of row t
 depend on rows <= t only (causal attention, causal taps, n-grams), so every step runs the same
 chain; a new token changes only its rows of the embedding and the 30 engram tables, copied by one
-small program. The token is the host's argmax over the card's row of logits (said in the CHECK
+small program. The token is the device's ARGMAX over the card's row of logits (said in the CHECK
 line). The engram indices (a 32-bit hash of the ids) are computed on the host: integer XOR /
 multiply has no VPU op. --isa: the prompt's logits on the ISA simulator, no generation."""
 from __future__ import annotations
@@ -129,9 +129,6 @@ def main() -> int:
     PL.host("SentencePiece tokenizer", "text")
     PL.host("engram table indices: 32-bit hash of the ids (integer xor / multiply, no VPU op)",
             "control", "scalar integer hashing per token")
-    if a.new and not a.isa:
-        PL.host("greedy pick: argmax over the card's logits row", "pick",
-                "no device ARGMAX program in this graph yet")
     from opentpu import needle3_graph as G
     from opentpu import resident as RG
     from opentpu.compiler import Tensor
@@ -169,6 +166,9 @@ def main() -> int:
     g = RG.Graph(cfg)
     padded = ids + [0] * (T - P)
     out = G.build(g, spec, W, padded)
+    am = g.argmax_rows(out) if (new or a.isa) else None     # the greedy pick, on the device
+    if am is not None:
+        PL.device("greedy pick: ARGMAX of each logits row (programs of the chain)", len(g.ops))
     print(f"{len(g.ops)} ops, {g.top / 2**20:.0f} MiB, built in {time.time() - t0:.1f} s", flush=True)
     img = g.image()
     ref = N.forward(spec, W, ids) if (a.ref or a.isa) else None
@@ -176,6 +176,9 @@ def main() -> int:
     if a.isa:
         img, st = RG.run_isa(cfg, g.compile(), img)
         dev = g.read(img, out)[:P]
+        pk = g.read(img, am)[:P]
+        check(all(int(pk[r, 1]) == int(dev[r].argmax()) for r in range(P)),
+              "the device's ARGMAX equals numpy's for every row of the prompt (ISA)")
     else:
         addr = token_addresses(g)
         t0 = time.time()
@@ -196,6 +199,8 @@ def main() -> int:
         t0 = time.time()
         st = plan.run(board)
         dt0 = time.time() - t0
+        def pick_row(r):                                  # (max, id) of the device's ARGMAX: two words
+            return int(board.read(am.addr + 4 * (am.pad + r) * am.rs, 8).view(np.float32)[1])
         dev = np.stack([logits_row(r) for r in range(P)])
         print(f"prompt pass: {st.get('cycles', 0) / 1e6:.2f} Mcycles, {dt0:.2f} s", flush=True)
 
@@ -203,14 +208,14 @@ def main() -> int:
         cos = (dev * ref).sum(1) / np.linalg.norm(dev, axis=1) / np.linalg.norm(ref, axis=1)
         check(float(cos.min()) > a.cos, f"prompt's {P} rows of logits, cosine to the fp32 reference > {a.cos}",
               f"min {cos.min():.5f}, mean {cos.mean():.5f}")
-        want, got = int(ref[-1].argmax()), int(dev[-1].argmax())
+        want, got = int(ref[-1].argmax()), (pick_row(P - 1) if board is not None else int(dev[-1].argmax()))
         check(want == got, "the first new token is the reference's",
               f"{sp.Decode([got])!r}" + ("" if want == got else f", reference {sp.Decode([want])!r}"))
 
     if new and board is not None:
         gl = DRAM = Tensor(0, (cfg.DRAM_BYTES // 512, 128), (128, 1))
         cur = list(ids)
-        nxt = int(dev[-1].argmax())
+        nxt = pick_row(P - 1)
         toks, t0, cyc = [], time.time(), 0
         for step in range(new):
             toks.append(nxt)
@@ -224,10 +229,10 @@ def main() -> int:
             RG.ChainPlan(board, None, tok_at, words=RG.compile_words(cfg, tg.ops)).run(board)
             st = plan.run(board)
             cyc += st.get("cycles", 0)
-            nxt = int(logits_row(len(cur) - 1).argmax())
+            nxt = pick_row(len(cur) - 1)
         dt = time.time() - t0
         text = sp.Decode([t for t in toks if t not in (EOS, IM_END)])
-        check(len(toks) > 0, f"{len(toks)} greedy tokens (the host's argmax over the card's logits row)",
+        check(len(toks) > 0, f"{len(toks)} greedy tokens (picked by the device's ARGMAX; the host reads one id)",
               f"{len(toks) / dt:.2f} tok/s wall, {cyc / max(1, len(toks)) / 1e6:.1f} Mcycles a token; "
               f"text {text!r}")
         if a.ref:

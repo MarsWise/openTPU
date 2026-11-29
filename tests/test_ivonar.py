@@ -54,8 +54,12 @@ SRC = os.environ.get("IVONAR_SRC")
 
 @pytest.mark.skipif(not SRC, reason="IVONAR_SRC (ivonar-inference/src) is not set")
 def test_mamba_step_matches_the_runtime():
-    sys.path.insert(0, SRC)
+    import types
     import torch
+    # load only quantization.py and recurrent.py: the package __init__ pulls in the web server (fastapi)
+    pkg = types.ModuleType("ivonar_inference")
+    pkg.__path__ = [os.path.join(SRC, "ivonar_inference")]
+    sys.modules.setdefault("ivonar_inference", pkg)
     from ivonar_inference.quantization import TernaryLinear
     from ivonar_inference.recurrent import RecurrentMixer
     rng = np.random.default_rng(3)
