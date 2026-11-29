@@ -1016,3 +1016,17 @@ separate confirmation before any PCIe-changing operation.
 - huihui Qwen3.5-4B fp4: ' Paris', 5.7 tok/s, rows 0.953-0.992; next run nvfp4 + int8 head.
 - r8_minicpmv.cmd: MiniCPM-V 4.7 35B-A3B (the user's 70.4 GB download) copied to the host, slim
   checkpoint and expert pool made there, an image question on the card.
+
+## 2026-11-29 (evening): card runs with the DDR3 termination preset
+- ECC under heavy load was the blocker, not the code: MiniCPM-V (prefill) and LFM2.5-8B (first token) died with
+  ECC_DED at the build's mode registers. Two sweeps (PaddleOCR-VL tower as the load, loadcal): drive 40 ohm,
+  RTT_NOM 40, RTT_WR 60 (`drv40_nom40`) read no error in both; the build's values were clean in 1 of 3.
+  `tools/ddr_odt_apply.py` applies it (volatile, restored at the end); r8_sd / r8_minicpmv / r8_lfm8b /
+  r8_more_models / r8_llm do it by default (ODT=none to skip). Small sample: the FPGA side of channel 0
+  (input termination, VREF, IDELAY) stays an open rebuild item.
+- With it, clean ECC: MiniCPM-V 35B-A3B (dog image answered, 5.1 tok/s decode), LFM2.5-8B-A1B (13.2 tok/s),
+  SD 1.5 LCM 512 px (5.9 Gcycles, 44 s), huihui Qwen3.5-4B. Needle 3: 16/16 tokens (170 Mcycles/token).
+  MiniCPM-V, LFM and SD were not compared numerically with their frameworks in these runs.
+- huihui nvfp4: cosine 0.9669 on one row against the 0.97 gate (FAIL kept; tokens right).
+- Open: diffusers import for the SD --ref check, Kokoro dilated-conv profile (profile_fit), Whistle/Mirage
+  reference implementation, host-compute audit (docs/nextgen/HOST_AUDIT.md), RTL regression on HEAD.

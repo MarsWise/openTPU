@@ -47,6 +47,7 @@ fi
 # the host's Python is 3.10: diffusers 0.41.0, the last for it (0.42+ need 3.11); --no-deps: the environment's other packages stay as they are)
 "$P" -c "import diffusers" 2>/dev/null || { echo "   installing diffusers 0.41.0 into $P's environment (the --ref check)";
   "${P%/python}/pip" install -q --no-deps "diffusers==0.41.0" || echo "   (diffusers install failed: no --ref check)"; }
+"$P" -c "import diffusers" 2>&1 | tail -2 | sed 's/^/   diffusers import: /'
 "$R/.venv/bin/python" -c "
 from opentpu.host.board import Board, XdmaTransport
 from opentpu.host import memcal

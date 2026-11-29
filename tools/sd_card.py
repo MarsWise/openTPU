@@ -316,7 +316,8 @@ def main() -> int:
     if a.ref:
         try:
             import diffusers  # noqa: F401
-        except ImportError:
+        except ImportError as e:
+            print(f"REFERENCE NOT RUN: import diffusers failed here: {e!r}")
             print("REFERENCE NOT RUN: diffusers is not installed for this Python "
                   "(pip install diffusers==0.43.0); compare the PNG elsewhere", flush=True)
             a.ref = False
