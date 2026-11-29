@@ -269,6 +269,7 @@ def main() -> int:
             t_w = time.time() - t0
             rows = RG.profile_board(board, named, at, words=words)
             print(RG.profile_table(rows, top=30), flush=True)
+            print(RG.profile_fit(named, rows), flush=True)
             st = {"programs": len(rows), "cycles": sum(c for _, c in rows), "profiled": True}
         else:
             # the two prompts' token rows (clip.tok: the only programs a prompt changes) run on

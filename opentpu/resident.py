@@ -593,6 +593,47 @@ def profile_table(rows, mhz: float = 133.333, top: int = 25) -> str:
     return "\n".join(lines)
 
 
+def profile_fit(named, rows, families: int = 4) -> str:
+    """Where a family's cycles go: per op family (profile_table's grouping) a least-squares fit
+    cycles ~ sum(c_class * instructions of the class) over the family's programs, classes LD, ST,
+    QACT, MM, VOP, other; with the mean instruction counts of a program. Programs with a LOOP
+    (static counts are not dynamic ones) are left out and counted. The coefficients are
+    cycles an instruction on average on the card -- an estimate that needs a family whose programs
+    differ in their mix (an unrolled kernel over many shapes); few programs or one shape: only the
+    means are meaningful. named: [(name, program)], rows: profile_board's [(name, cycles)]."""
+    import re
+    from . import isa as I
+    cls = {I.LD: 0, I.ST: 1, I.QACT: 2, I.MM: 3, I.TMM: 3, I.VOP: 4}
+    names = ["LD", "ST", "QACT", "MM", "VOP", "other"]
+    fam: dict = {}
+    skipped = 0
+    for (n, prog), (_, cyc) in zip(named, rows):
+        if any(i.op == I.LOOP for i in prog):
+            skipped += 1
+            continue
+        k = re.sub(r"\d+", "", re.sub(r"\.\d+$", "", n))
+        v = np.zeros(6)
+        for i in prog:
+            v[cls.get(i.op, 5)] += 1
+        fam.setdefault(k, []).append((v, cyc))
+    tot = {k: sum(c for _, c in e) for k, e in fam.items()}
+    lines = [f"cycle fit by instruction class ({skipped} programs with a LOOP left out)"]
+    for k in sorted(tot, key=lambda k: -tot[k])[:families]:
+        A = np.array([v for v, _ in fam[k]])
+        y = np.array([c for _, c in fam[k]], float)
+        mean = A.mean(axis=0)
+        lines.append(f"  {k}: {len(y)} programs, mean {y.mean():.0f} cycles; mean instrs " +
+                     " ".join(f"{nm} {m:.0f}" for nm, m in zip(names, mean) if m))
+        use = [j for j in range(6) if A[:, j].std() > 0 or len(y) == 1]
+        if len(y) >= 8 and len(use) >= 2:
+            coef, *_ = np.linalg.lstsq(A[:, use], y, rcond=None)
+            pred = A[:, use] @ coef
+            r2 = 1 - ((y - pred) ** 2).sum() / max(((y - y.mean()) ** 2).sum(), 1e-9)
+            lines.append("    fit: " + ", ".join(f"{names[j]} {c:.1f}" for j, c in zip(use, coef)) +
+                         f" cycles each (R^2 {r2:.3f})")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- host-side compile / plan cache
 _FORK: dict = {}
 

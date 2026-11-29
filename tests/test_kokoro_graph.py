@@ -158,3 +158,17 @@ def test_graph_a_on_the_real_weights():
     for k in ("bert", "d_en", "d", "dur_x", "t_en"):
         assert _cos(g.read(img, kk.t[k]), out[k].numpy()) > 0.997, k
     assert KG.round_durations(g.read(img, dur)).tolist() == out["pred_dur"].tolist()
+
+
+def test_profile_fit_recovers_per_instruction_cycles():
+    """profile_fit: cycles = 70 an LD + 5 a MM, exactly, over programs of different mixes."""
+    from opentpu import isa as I
+    rng = np.random.default_rng(0)
+    named, rows = [], []
+    for i in range(20):
+        nl, nm = int(rng.integers(10, 200)), int(rng.integers(1, 30))
+        prog = [I.Instr(I.LD) for _ in range(nl)] + [I.Instr(I.MM) for _ in range(nm)]
+        named.append((f"fam.{i}", prog))
+        rows.append((f"fam.{i}", 70 * nl + 5 * nm))
+    out = RG.profile_fit(named, rows)
+    assert "LD 70.0" in out and "MM 5.0" in out and "R^2 1.000" in out, out

@@ -1,0 +1,15 @@
+# Whistle, Mirage, Woof, MusicGen-small: inventory and blockers (2026-11-29)
+
+Source inspection only (configs and tensor names / shapes of the files on disk). **Nothing here was lowered,
+simulated or run on the card.** Status of all four: PLANNED; the blocker of each is named.
+
+| Model | Files | What the files say | Blocker |
+|---|---|---|---|
+| **Whistle** (Cactus, ASR, Apache-2.0) | `whistle.safetensors` (JAX/flax layout, 116 tensors, 55.2M params, F32), `whistle.cact` | config: engine `Cactus-Compute/needle3`, GQA attention, Hadamard MLP, group 128; 8 conformer-style layers of width 512: self-attn (q 384 / k 96 / v 128 with q/k norm, a gate), conv module (pw1 512->1024, depthwise k = 9, pw2), a Hadamard MLP twice (macaron); embedding 8199 x 512; 30 s of 16 kHz audio, 80 ms frames | **No reference implementation**: only weights and a C++ `.cact` runtime. Needs the Cactus engine's graph (conformer order, gate, audio front-end) read from its source; our Needle 3 graph has the Hadamard MLP and GQA but not the conv module or the audio front-end |
+| **Mirage** (Cactus, vision-language, Apache-2.0) | `mirage.safetensors` (583 tensors, 54.1M params, F32), `mirage.cact` | config: 5-stage conv stem (32..512), 16 body layers with a 65-tap long convolution (`hconv`), GRN, depthwise 3x3 mix, 12 attention layers (4 heads, 1 KV head), 8 decoder layers (dim 512, 2 KV heads, qk 48 / v 64), hashed slot embeddings (18432 slots, orders 2 and 3), 512 px canvas, detection / region heads, 2-bit weights (4-bit embeddings) | **No reference implementation** (same as Whistle). The 65-tap depthwise 1D convolutions and the hashed-slot lookup are operators we do not have as kernels (a long depthwise conv fits the VPU `depthwise` pattern; the hash lookup is `gather`) |
+| **Woof** (Underdog, TTS, non-commercial licence) | `woof_int8.npz` (176 arrays, 40 MB; int8 + fp32 scales), `underdog_woof/*.py` | A numpy reference exists (`runtime.py`, 381 lines): a 32-layer, 448-wide transformer that generates 32-dim latents (head blocks 8 x 320, conditioning `ada`), then a decoder (8 transformer layers of 512, a SEANet-style transposed-convolution stack). Voices Juno and Mira | Large: an autoregressive latent loop (host orchestrated, like Kokoro's frames) plus a conv decoder; uses `torch` for its random numbers (`TorchRandn`), so a bit-exact comparison needs the same stream. The licence forbids commercial use |
+| **MusicGen-small** (Meta, CC-BY-NC 4.0) | `model.safetensors` (2.36 GB), plus `state_dict.bin` / `compression_state_dict.bin` / `pytorch_model.bin` (**pickles: not loaded**) | not opened in this session | HF `transformers` is the reference (decoder LM with cross-attention to a T5 text encoder, 4 codebooks with a delay pattern, then the EnCodec decoder). The safetensors file is the only weights source we may load |
+
+Reading order if any of them is taken next: MusicGen (reference exists, standard transformer + SEANet
+conv decoder like Kokoro's), Woof (numpy reference), then Whistle and Mirage once the Cactus engine's
+source has been read.

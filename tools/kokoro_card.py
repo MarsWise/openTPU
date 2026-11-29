@@ -109,6 +109,7 @@ class BoardRunner:
         if self.profile:                       # each program on its own: its cycles
             rows = RG.profile_board(self.b, progs, at)
             print(RG.profile_table(rows), flush=True)
+            print(RG.profile_fit(progs, rows), flush=True)
             return {"programs": len(rows), "cycles": sum(c for _, c in rows), "profiled": True}
         return RG.run_board_chained(self.b, progs, at)
 
