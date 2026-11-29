@@ -39,6 +39,8 @@ def main():
     keep, skipped, nb = {}, 0, 0
     drop = ("model.visual.",) if a.mtp else ("model.visual.", "mtp.")
     for f in sorted(src.glob("*.safetensors")):
+        if f.name.startswith("."):          # (a marker file, not a shard)
+            continue
         with safe_open(str(f), "pt") as h:
             for k in h.keys():
                 if (".experts." in k or k.startswith(drop)

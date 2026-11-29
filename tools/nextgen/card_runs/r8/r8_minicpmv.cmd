@@ -11,14 +11,16 @@ set O=-o UserKnownHostsFile="%KH%" -o ConnectTimeout=15
 set SRC=C:\ai-models\vlm\MiniCPM-V-4.7-35B-A3B
 set DST=openTPU_BitNET/models/MiniCPM-V-4.7-35B-A3B-full
 if not exist "%SRC%\config.json" (echo no %SRC%\config.json & pause & exit /b 2)
+rem the markers were once named .done_<shard>.safetensors: empty files that the readers' *.safetensors glob took for shards
+ssh %O% %H% "cd ~/%DST% && for m in .done_*.safetensors; do [ -e \"$m\" ] && mv \"$m\" \"$m.ok\"; done; true"
 ssh %O% %H% "test -f ~/%DST%/.copied || test -f ~/openTPU_BitNET/models/MiniCPM-V-4.7-35B-A3B/model.safetensors || { mkdir -p ~/%DST%; a=$(df --output=avail -BG ~/%DST% | tail -1 | tr -dc 0-9); echo host free: ${a} GB; [ ${a} -ge 100 ] || { echo NOT ENOUGH DISK on the host: 100 GB needed; exit 1; }; }" || (pause & exit /b 1)
 ssh %O% %H% "test -f ~/%DST%/.copied || test -f ~/openTPU_BitNET/models/MiniCPM-V-4.7-35B-A3B/model.safetensors" && goto run
 echo Copying %SRC% to the host once (file by file)...
 for %%f in ("%SRC%\*.safetensors" "%SRC%\*.json" "%SRC%\*.jinja") do (
-  ssh %O% %H% "test -f ~/%DST%/.done_%%~nxf" || (
+  ssh %O% %H% "test -f ~/%DST%/.done_%%~nxf.ok" || (
     echo   %%~nxf
     scp %O% "%%~f" %H%:%DST%/ || goto fail
-    ssh %O% %H% "touch ~/%DST%/.done_%%~nxf" || goto fail
+    ssh %O% %H% "touch ~/%DST%/.done_%%~nxf.ok" || goto fail
   )
 )
 ssh %O% %H% "touch ~/%DST%/.copied" || goto fail
