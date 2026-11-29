@@ -41,6 +41,9 @@ TRIALS = {          # name: (drive, RTT_NOM, RTT_WR)
     "drv40_nom120": ("40", "120", "60"),
     "wr120": ("34", "60", "120"),
     "wr_off": ("34", "60", "off"),
+    "drv40_wroff": ("40", "60", "off"),
+    "drv40_nomoff": ("40", "off", "60"),
+    "drv40_nom40": ("40", "40", "60"),
 }
 
 
@@ -69,6 +72,10 @@ def main() -> int:
     ap.add_argument("--load", help="the load command (default: PaddleOCR-VL, one rendered line)")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--out", default="/tmp/ddr_odt_sweep.json")
+    ap.add_argument("--loadcal", action="store_true",
+                    help="centre the read taps under the core's load after each calibration (loadcal.center, "
+                         "as the card's first scrub does after a bitstream load): the sweep of 2026-11-29 "
+                         "measured at the idle calibration's taps")
     a = ap.parse_args()
     from opentpu.host import ddrcal, memcal, selfcal
     from opentpu.host.board import Board, XdmaTransport
@@ -112,6 +119,20 @@ def main() -> int:
                 restore(b)
                 continue
             b.scrub(force=True)
+            if a.loadcal:
+                # the host's calibration where loadcal reads it (memcal.last: the CPU is held, so the
+                # host's channels replace its mailbox result), then the taps centred under the load
+                from opentpu.host import loadcal
+                memcal._save(b.t, {"time": time.time(), "by": "host", "channels": cal})
+                try:
+                    lc = loadcal.center(b, log=lambda m: None)
+                    w = [[x["taps"] for x in lc["channels"][ch]["lanes"]] for ch in (0, 1)]
+                    rec["load_windows"] = w
+                    print(f"   loadcal: windows under load ch0 {w[0]} ch1 {w[1]}", flush=True)
+                except Exception as e:                  # (center puts the calibrated taps back)
+                    rec["loadcal_error"] = str(e)
+                    print(f"   loadcal FAILED: {e}", flush=True)
+                b.scrub(force=True)                     # (zeros again: the BIST's region, check bits)
             e0 = memcal.ecc(b.t)
             b.close()
             cmd = load or [sys.executable, str(ROOT / "tools/paddleocr_card.py"),

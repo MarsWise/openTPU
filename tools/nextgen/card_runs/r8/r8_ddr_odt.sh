@@ -14,7 +14,10 @@ git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git mer
 echo "== $(date +%H:%M:%S) $(git log --oneline -1 | cut -c1-90)"
 [ -f "$R/models/PaddleOCR_VL_1.6/model.safetensors" ] || { echo "== no PaddleOCR-VL in models/ (r8_paddleocr.cmd copies it)"; exit 1; }
 export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
-timeout 14400 "$P" tools/ddr_odt_sweep.py ${TRIALS:+--trials $TRIALS}
+# LOADCAL=1 (the default now): the read taps centred under the core's load after each calibration, as after a
+# bitstream load (2026-11-29's first sweep measured at the idle taps: every trial read errors, drive 40 ohm the fewest)
+if [ "${LOADCAL:-1}" = 1 ]; then X="--loadcal"; : "${TRIALS:=base,drv40,drv40_nom120,drv40_nom40,drv40_nomoff,drv40_wroff}"; else X=""; fi
+timeout 14400 "$P" tools/ddr_odt_sweep.py $X ${TRIALS:+--trials $TRIALS}
 rc=$?
 echo; echo "== $(date +%H:%M:%S) DONE rc $rc"
 exit $rc

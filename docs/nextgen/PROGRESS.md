@@ -997,3 +997,22 @@ separate confirmation before any PCIe-changing operation.
 - r8_more_models.cmd huihui-qwen35-4b: huihui-ai/Huihui-Qwen3.5-4B-abliterated safetensors (the same
   weights as its GGUF; no GGUF loader for qwen35 needed), fp4.
 - r8_sd.sh installs diffusers 0.43.0 into the reference environment for the --ref check (approved).
+
+## 2026-11-29 (evening): card logs, fixes
+
+- Card tests 17/17 again on 16b4564a-lean (81dc3958), ECC 0/0.
+- Needle 3 on the card: prompt pass PHYS (cos min 0.99982, 1.34 s); decode wrong because the token
+  programs' chain plan was placed at the pass's slot address (a plan's slots are written once) —
+  token plans now have their own 1 MiB below the pass's.
+- SD 512 px: the noise op (one 16384-word row) exhausted TMEM; a compile check of the whole 512 px
+  graph (random weights, SD 1.5 shapes) found 100 more programs over IMEM (LayerNorm over 4096 rows,
+  one head's 4096 keys quantized). Graph.layer_norm halves its rows until a program fits,
+  Graph.attention splits a head's key rows (kv_rows), the step ops and TAESD's clamp in row blocks:
+  all 16242 distinct ops compile. diffusers 0.41.0 (--no-deps; the host's Python is 3.10).
+- DDR3 sweep at the idle taps: every setting reads errors on channel 0 (DED in all); the DRAM's
+  40 ohm drive the fewest (20 / 3). The next sweep centres the read taps under load (loadcal) per
+  setting; if errors remain, the FPGA side of channel 0 (input termination / VREF / IDELAY) is a
+  rebuild.
+- huihui Qwen3.5-4B fp4: ' Paris', 5.7 tok/s, rows 0.953-0.992; next run nvfp4 + int8 head.
+- r8_minicpmv.cmd: MiniCPM-V 4.7 35B-A3B (the user's 70.4 GB download) copied to the host, slim
+  checkpoint and expert pool made there, an image question on the card.

@@ -481,7 +481,9 @@ class SD:
         z [h, w, 4] dense (no scaling: AutoencoderTiny's scaling factor is 1) -> [8h, 8w, 3]."""
         P = "taesd.decoder.layers."
         zc = g.tensor(z.H * z.W, z.C)
-        g.op("taesd.clamp", softclamp_k, x=_dt(z).rows(), y=zc.rows(), c=3.0)
+        zd = _dt(z)
+        g._rowwise("taesd.clamp", softclamp_k, zd.L, zd.C,
+                   lambda r0, r1: dict(x=zd.rows(r0, r1), y=zc.rows(r0, r1)), tiles=16, c=3.0)
         x = self.bordered(g, _t2(zc, z.H, z.W), "taesd.border")
         i = 0
 
@@ -614,10 +616,14 @@ def build_txt2img(g, sd: SD, ids_c, ids_u, h: int, w: int, steps: int, gs: float
     cnt = g.const(RD.bits(RD.counters(n)).view(np.float32))
     seed = g.tensor(1, 1)
 
+    import math
+    nb = math.gcd(n, 1024)                  # rows of at most 1024 words (TMEM at 512 px: n 16384);
+                                            # the counters are linear, so the draw is the same
+
     def noise(y, key):
         g.op(f"sd.noise{key}", RN.seeded_normal_rows, c=Tensor(cnt, (n,), (1,)),
-             seed=Tensor(seed.addr, (1,), (1,)), y=Tensor(y.addr, (1, n), (n, 1)), M=1, N=n,
-             key=key)
+             seed=Tensor(seed.addr, (1,), (1,)), y=Tensor(y.addr, (n // nb, nb), (nb, 1)),
+             M=n // nb, N=nb, key=key)
     noise(x, 1)
     sched = ddim_schedule(steps) if sampler == "ddim" else lcm_schedule(steps)
     lat = [x, g.tensor(h * w, 4)]                       # ping-pong latents
@@ -647,21 +653,24 @@ def build_txt2img(g, sd: SD, ids_c, ids_u, h: int, w: int, steps: int, gs: float
             used.append(g.top)
         if sampler == "ddim":
             _, a, b = st
-            g.op(f"s{s}.ddim", cfg_ddim_k, x=xin.rows(), eu=eu_keep.rows(), ec=ec_keep.rows(),
-                 y=xout.rows(), gs=float(gs), a=float(a), b=float(b))
+            g._rowwise(f"s{s}.ddim", cfg_ddim_k, xin.L, xin.C, lambda r0, r1: dict(
+                x=xin.rows(r0, r1), eu=eu_keep.rows(r0, r1), ec=ec_keep.rows(r0, r1),
+                y=xout.rows(r0, r1)), tiles=16, gs=float(gs), a=float(a), b=float(b))
             continue
         _, a, b, c = st
         e = ec_keep
         if guided:
-            g.op(f"s{s}.cfg", cfg_k, eu=eu_keep.rows(), ec=ec_keep.rows(), y=e_cfg.rows(),
-                 gs=float(gs))
+            g._rowwise(f"s{s}.cfg", cfg_k, e_cfg.L, e_cfg.C, lambda r0, r1: dict(
+                eu=eu_keep.rows(r0, r1), ec=ec_keep.rows(r0, r1), y=e_cfg.rows(r0, r1)),
+                tiles=16, gs=float(gs))
             e = e_cfg
-        kw = {}
         if c:
             noise(z, 2 + s)
-            kw = dict(z=z.rows(), c=float(c))
-        g.op(f"s{s}.lcm", lcm_k, x=xin.rows(), e=e.rows(), y=xout.rows(), a=float(a),
-             b=float(b), **kw)
+        # (row blocks: whole [h w, 4] tiles fill TMEM at 512 px)
+        g._rowwise(f"s{s}.lcm", lcm_k, xin.L, xin.C, lambda r0, r1, e=e, c=c: dict(
+            x=xin.rows(r0, r1), e=e.rows(r0, r1), y=xout.rows(r0, r1),
+            **(dict(z=z.rows(r0, r1)) if c else {})), tiles=16, a=float(a), b=float(b),
+            **(dict(c=float(c)) if c else {}))
     x = lat[len(sched) % 2]
     g.top = arena
     at = len(g.ops)

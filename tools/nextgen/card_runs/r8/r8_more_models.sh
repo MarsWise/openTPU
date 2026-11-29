@@ -40,7 +40,9 @@ for m in "$@"; do
       echo "1a311d069f600340421921d25fdf039aa9d1708079149d0a987e42d26250fb19  $M/model.safetensors" | sha256sum -c --status \
         || { echo "== bonsai-1bit: SHA256 MISMATCH"; rc=1; continue; } ;;
     huihui-qwen35-4b)                        # huihui-ai/Huihui-Qwen3.5-4B-abliterated (Apache 2.0; Qwen3.5-4B, 32
-      X="--wformat fp4"                      # layers, hidden 2560): the bf16 safetensors (9.1 GB, ~75 min at 2 MB/s,
+      X="${HX:---wformat nvfp4 --head-format int8 --cos 0.97}"   # (fp4 everywhere, 16b4564a: rows 0.953-0.992,
+                                             # ' Paris', 5.70 tok/s; HX="--wformat fp4 --cos 0.95" for that)
+                                             # layers, hidden 2560): the bf16 safetensors (9.1 GB, ~75 min at 2 MB/s,
       mkdir -p "$M"                          # resumes) in otpu-chat's qwen35 path; its GGUF is the same weights
       for f in config.json generation_config.json tokenizer_config.json chat_template.jinja model.safetensors.index.json \
                tokenizer.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors; do

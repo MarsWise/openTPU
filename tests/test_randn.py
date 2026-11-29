@@ -93,3 +93,17 @@ def test_resident_noise_from_a_raw_seed():
     for k, y in enumerate(outs):
         np.testing.assert_array_equal(g.read(img, y).view(np.uint32),
                                       RD.seeded_reference(T, A, seed, k).view(np.uint32))
+
+
+def test_seeded_rows_split_is_one_draw():
+    """SD's noise in rows of 1024 words (sd_graph: TMEM at 512 px) is the draw of one row of
+    M * N: the counters are linear, so the split changes no value; 16 rows of 1024 compile in
+    the card's TMEM (one row of 16384 did not)."""
+    from opentpu.isasim import lean_config
+    seed, key = 0x1234567, 3
+    cfg = lean_config(DRAM_BYTES=1 << 24)
+    got = launch(RD.seeded_normal_rows, cfg, c=Input(_ctr(16 * 1024)),
+                 seed=Input(np.array([seed], np.uint32).view(np.float32)),
+                 y=Output((16, 1024)), M=16, N=1024, key=key).outputs["y"]
+    np.testing.assert_array_equal(got.reshape(-1).view(np.uint32),
+                                  RD.seeded_reference(1, 16 * 1024, seed, key).reshape(-1).view(np.uint32))

@@ -34,9 +34,10 @@ fetch madebyollin/taesd config.json "$T" - &&
 fetch madebyollin/taesd README.md "$T" - || { echo "== LCM-LoRA / TAESD not available"; exit 1; }
 
 export PYTHONPATH=$R
-# the --ref check needs diffusers in the reference Python (approved by the user 2026-11-29: installed once)
-"$P" -c "import diffusers" 2>/dev/null || { echo "   installing diffusers 0.43.0 into $P's environment (the --ref check)";
-  "${P%/python}/pip" install -q "diffusers==0.43.0" || echo "   (diffusers install failed: no --ref check)"; }
+# the --ref check needs diffusers in the reference Python (approved by the user 2026-11-29: installed once;
+# the host's Python is 3.10: diffusers 0.41.0, the last for it (0.42+ need 3.11); --no-deps: the environment's other packages stay as they are)
+"$P" -c "import diffusers" 2>/dev/null || { echo "   installing diffusers 0.41.0 into $P's environment (the --ref check)";
+  "${P%/python}/pip" install -q --no-deps "diffusers==0.41.0" || echo "   (diffusers install failed: no --ref check)"; }
 "$R/.venv/bin/python" -c "
 from opentpu.host.board import Board, XdmaTransport
 from opentpu.host import memcal

@@ -173,11 +173,14 @@ def main() -> int:
         tok_ops = [op for op in g.ops if is_token_op(op[0])]
         rest = [op for op in g.ops if not is_token_op(op[0])]
         words = RG.compile_words(cfg, rest)
-        at = -(-(g.top + (1 << 20)) // 4096) * 4096
+        # the token programs' slots below the plan's: a plan's slots stay written after its first
+        # run (written), so another plan at the same address would replace the pass's programs
+        tok_at = -(-(g.top + (1 << 20)) // 4096) * 4096
+        at = tok_at + (1 << 20)
         plan = RG.ChainPlan(board, None, at, words=words)
         print(f"{len(words)} programs compiled and planned in {time.time() - t0:.1f} s", flush=True)
         board.write(0, img)
-        RG.ChainPlan(board, None, at, words=RG.compile_words(cfg, tok_ops)).run(board)
+        RG.ChainPlan(board, None, tok_at, words=RG.compile_words(cfg, tok_ops)).run(board)
 
         def logits_row(r):
             return board.read(out.addr + 4 * (out.pad + r) * out.rs, 4 * out.C).view(np.float32).copy()
@@ -209,7 +212,7 @@ def main() -> int:
             tg.op("tok", RG.copies_k, src=gl, dst=DRAM,
                   moves=tuple(token_moves(spec, addr, cur + [0] * (T - len(cur)), [len(cur) - 1])),
                   width=128)
-            RG.ChainPlan(board, None, at, words=RG.compile_words(cfg, tg.ops)).run(board)
+            RG.ChainPlan(board, None, tok_at, words=RG.compile_words(cfg, tg.ops)).run(board)
             st = plan.run(board)
             cyc += st.get("cycles", 0)
             nxt = int(logits_row(len(cur) - 1).argmax())

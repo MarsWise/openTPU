@@ -922,14 +922,17 @@ _graph_2d_ops()
 # ---------------------------------------------------------------- attention
 @ol.jit
 def attention_k(q, k, v, o, kv, H: int, KVH: int, dh: int, groups: tuple, scale: float,
-                block: int = 128, kv_heads: tuple | None = None, attend: bool = True):
+                block: int = 128, kv_heads: tuple | None = None, attend: bool = True,
+                kv_rows: tuple | None = None):
     """o rows = softmax(q k^T * scale) v per head (GQA), q [Lq, H*dh], k / v [Lk, KVH*dh] in
     PyTorch's [L, heads * d] rows, o [Lq, H*dh] likewise. groups: (r0, r1, n): query rows
     r0 .. r1 - 1 see keys 0 .. n - 1 (a prefix-LM / causal mask as groups of rows). The keys
     and values are quantized once into the kv scratch (sdpa's layout), each group's heads
     then attend its first n keys (flash attention, attention._attend_heads). kv_heads: the KV
     heads this program quantizes into the scratch (None: all; (): none, an earlier program's);
-    attend False: the quantization only (Graph.attention splits a long attention so)."""
+    attend False: the quantization only (Graph.attention splits a long attention so). kv_rows:
+    (r0, r1), the key rows this program quantizes (None: all; a multiple of act_rows apart:
+    SD 1.5 at 512 px, 4096 keys a head, takes several programs a head)."""
     from .compiler import Affine, k_scale_bytes
     from .kernels.attention import _attend_heads
     from .kernels.sdpa import up, LOG2E
@@ -954,9 +957,10 @@ def attention_k(q, k, v, o, kv, H: int, KVH: int, dh: int, groups: tuple, scale:
     if len(todo):
         kt = ol.zeros([R, dp])
         vt = ol.zeros([R, dp])
+        k0, k1 = kv_rows if kv_rows is not None else (0, Lk)
         for g in todo:
-            for r0 in range(0, Lk, R):
-                n = min(R, Lk - r0)
+            for r0 in range(k0, k1, R):
+                n = min(R, k1 - r0)
                 ol.load(k[r0:r0 + n, g * dh:(g + 1) * dh], out=kt[0:n, 0:dh])
                 ol.load(v[r0:r0 + n, g * dh:(g + 1) * dh], out=vt[0:n, 0:dh])
                 vit_append(cache, g, r0, kt[0:n, :], vt[0:n, :])
@@ -989,6 +993,7 @@ def attention_k(q, k, v, o, kv, H: int, KVH: int, dh: int, groups: tuple, scale:
 # Graph.attention splits an attention whose keys need more than ATTN_KV_RUNS vit_append runs
 # (KV heads x row blocks), or with a group of more than ATTN_SPLIT_ROWS query rows; the query
 # programs take ATTN_QBLOCK_RUNS (head, key block) attends (about 10 instructions each)
+LN_ROWS = 1024             # Graph.layer_norm: more rows than these are measured against IMEM
 LINEAR_ROWS = 256          # Graph.linear: rows a program takes (the same rows' arithmetic)
 ATTN_KV_RUNS = 96
 ATTN_SPLIT_ROWS = 64
@@ -1016,7 +1021,8 @@ def _attn_op():
         def fits(**kw) -> bool:                 # the program's length (by shape: cached)
             key = (q.L, k.L, H, KVH, dh, tuple((r1 - r0, nk) for r0, r1, nk in kw["groups"]),
                    kw.get("kv_heads") if kw.get("kv_heads") is None else len(kw["kv_heads"]),
-                   kw.get("attend", True))
+                   kw.get("attend", True),
+                   None if kw.get("kv_rows") is None else kw["kv_rows"][1] - kw["kv_rows"][0])
             if key not in sizes:
                 from .runtime import compile_kernel
                 try:
@@ -1042,9 +1048,17 @@ def _attn_op():
         hp = max(1, min(KVH, ATTN_KV_RUNS // kv_chunks))
         while hp > 1 and not fits(groups=(), kv_heads=tuple(range(hp)), attend=False):
             hp //= 2
-        for i, g0 in enumerate(range(0, KVH, hp)):
-            self.op(f"{name}.kv{i}", attention_k, **args, groups=(),
-                    kv_heads=tuple(range(g0, min(KVH, g0 + hp))), attend=False)
+        kr = k.L                                # key rows a program (one head's too long: SD at
+        while kr > R and not fits(groups=(), kv_heads=tuple(range(hp)), attend=False,    # 512 px)
+                                  kv_rows=(0, kr)):
+            kr = max(R, kr // 2 // R * R)
+        i = 0
+        for g0 in range(0, KVH, hp):
+            for k0 in range(0, k.L, kr):
+                rows = {} if kr >= k.L else dict(kv_rows=(k0, min(k.L, k0 + kr)))
+                self.op(f"{name}.kv{i}", attention_k, **args, groups=(),
+                        kv_heads=tuple(range(g0, min(KVH, g0 + hp))), attend=False, **rows)
+                i += 1
         parts = []
         for r0g, r1g, nk in groups:
             kb = -(-nk // min(128, -(-nk // D) * D))           # key blocks of a query block
@@ -1112,9 +1126,37 @@ def _tf_ops():
         return y
 
     def layer_norm(self, x: DT, w, b, eps: float, y: DT | None = None, name="layer_norm") -> DT:
+        """One program, or programs of fewer rows (halved until one fits IMEM) when the whole
+        does not fit (SD 1.5 at 512 px: 4096 rows x 320, 10503 instructions); the rows are
+        independent, so the results are the whole program's."""
         y = y or self.tensor(x.L, x.C)
-        self.op(name, E.layer_norm, x=x.rows(), w=self.vec(w), b=self.vec(b), y=y.rows(),
-                M=x.L, N=x.C, eps=eps)
+        wv, bv = self.vec(w), self.vec(b)
+        sizes = self.__dict__.setdefault("_ln_sizes", {})
+        R = self.cfg.act_rows
+
+        def fits(n: int) -> bool:
+            key = (n, x.C, eps)
+            if key not in sizes:
+                from .runtime import compile_kernel
+                try:
+                    comp, _ = compile_kernel(E.layer_norm, self.cfg, x=x.rows(0, n), w=wv, b=bv,
+                                             y=y.rows(0, n), M=n, N=x.C, eps=eps)
+                    sizes[key] = len(comp.programs[0])
+                except ol.CompileError:
+                    sizes[key] = self.cfg.IMEM_WORDS
+            return sizes[key] <= self.cfg.IMEM_WORDS // 8
+
+        rb = x.L
+        if x.L > LN_ROWS:                       # (short ones: one program, unmeasured, as before)
+            while rb > R and not fits(rb):
+                rb = max(R, rb // 2 // R * R)
+        if rb >= x.L:
+            self.op(name, E.layer_norm, x=x.rows(), w=wv, b=bv, y=y.rows(), M=x.L, N=x.C, eps=eps)
+            return y
+        for i, r0 in enumerate(range(0, x.L, rb)):
+            r1 = min(x.L, r0 + rb)
+            self.op(f"{name}.{i}", E.layer_norm, x=x.rows(r0, r1), w=wv, b=bv, y=y.rows(r0, r1),
+                    M=r1 - r0, N=x.C, eps=eps)
         return y
 
     def rope(self, x: DT, H: int, dh: int, positions, base: float = 10000.0,
