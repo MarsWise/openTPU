@@ -3,7 +3,7 @@
 # "The capital of France is", every row's logits against the family's fp32 reference on the host CPU (a check), the
 # next token the reference's, 32 greedy tokens on the card, ECC per model. The weights come
 # with r8_more_models.cmd (~/llm_card/<name>: safetensors, config and tokenizer files only, no code).
-# r8_more_models.sh [reasonlite lfm25-thinking functiongemma qwen35-4b]. Zeros over DRAM before each model.
+# r8_more_models.sh [reasonlite lfm25-thinking functiongemma bonsai-1bit qwen35-4b]. Zeros over DRAM before each model.
 # No bitstream load, no rescan, no calibration change.
 set -u
 exec 9>/tmp/claude_run.lock
@@ -25,11 +25,20 @@ b = Board(XdmaTransport('/dev/xdma0'), check=False)
 if sys.argv[1] == 'scrub': b.scrub(force=True)
 i = b.info()
 print('   ' + sys.argv[1] + ': build', hex(i.get('build_id') or 0), 'ECC', memcal.ecc(b.t), 'ECC_DED', bool(i['status'] & (1 << 9)), 'temp', i.get('temp_c'))" "$1"; }
-[ $# -gt 0 ] || set -- reasonlite lfm25-thinking functiongemma   # (qwen35-4b: named only, see below)
+[ $# -gt 0 ] || set -- reasonlite lfm25-thinking functiongemma bonsai-1bit   # (qwen35-4b: named only)
 rc=0
 for m in "$@"; do
   M=$HOME/llm_card/$m; X=""
   case "$m" in
+    bonsai-1bit)                             # PrismML Bonsai 1.7B MLX 1-bit (Apache 2.0): every group's bias is
+      X="--wformat tgsc --head-format tgsc"  # -scale / 2, so the weights are +-scale / 2: TMM GSC's values, no BIN
+      mkdir -p "$M"
+      for f in config.json tokenizer.json model.safetensors; do
+        [ -s "$M/$f" ] || curl -fsSL --limit-rate 2M --retry 5 -C - -o "$M/$f" \
+          "https://huggingface.co/prism-ml/Bonsai-1.7B-mlx-1bit/resolve/main/$f" || echo "   download failed: $f"
+      done
+      echo "1a311d069f600340421921d25fdf039aa9d1708079149d0a987e42d26250fb19  $M/model.safetensors" | sha256sum -c --status \
+        || { echo "== bonsai-1bit: SHA256 MISMATCH"; rc=1; continue; } ;;
     qwen35-4b) X="--wformat fp4" ;;          # the folder's model: 43 layers, hidden 3968, vocab 478656:
                                              # 6894 MiB in fp4 (layers 3989, head 997, tables 1878), > 4096
   esac

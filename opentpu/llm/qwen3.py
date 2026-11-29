@@ -1029,9 +1029,10 @@ class Image(EmbedHost):
         # W_down in column parts of the MLP's F chunk: each down MM streams one part, whose
         # scales are then contiguous (with row-major scales every row would cost a DRAM beat);
         # the chunk by W_down's format
-        self.dchunks = {fd: (self.f_loc if fd == Q.TERNARY else
+        self.dchunks = {fd: (self.f_loc if fd in (Q.TERNARY, Q.TERNARY_GSC, Q.TGSC) else
                              _chunk(self.f_loc, D, D if fd == "int8" else 2 * D))
-                        for fd in sorted({f[2] for f in self.lf})}  # (ternary: one part)
+                        for fd in sorted({f[2] for f in self.lf})}  # (ternary: one part; a
+        #   ternary part must start on four K-blocks, 768 of Bonsai 1.7B's 6144 does not)
         self.dchunk = self.dchunks[self.lf[0][2]]
         self.bofs, self.bsize = {}, {}                  # per layout: offsets inside its block
         for key in dict.fromkeys(self.lf):

@@ -1,6 +1,6 @@
 @echo off
 rem Claude: models that ran only on the ISA simulator, on the card (otpu-chat --strict-fpga, greedy, 64 tokens):
-rem   r8_more_models.cmd [reasonlite lfm25-thinking functiongemma qwen35-4b]
+rem   r8_more_models.cmd [reasonlite lfm25-thinking functiongemma bonsai-1bit qwen35-4b]
 rem Copies each model once from C:\ai-models to the host's ~/llm_card/<name> (*.safetensors, *.json, tokenizer files;
 rem no .py), Qwen3.5-4B Qwenputer is 18 GB. Saves r8_more_models.log here. No bitstream load, no rescan.
 rem Not during another run on the card.
@@ -10,7 +10,7 @@ set H=nvx@192.168.0.157
 set O=-o UserKnownHostsFile="%KH%" -o ConnectTimeout=15
 set A=C:\ai-models
 set LIST=%*
-if "%LIST%"=="" set LIST=reasonlite lfm25-thinking functiongemma qwen35-4b
+if "%LIST%"=="" set LIST=reasonlite lfm25-thinking functiongemma bonsai-1bit
 ssh %O% %H% "pgrep -f '[c]laude_exec.sh' >/dev/null" && (echo A measurement run is in progress on the host: wait for it to finish first. & pause & exit /b 1)
 for %%m in (%LIST%) do (
   set "SRC="
@@ -18,7 +18,9 @@ for %%m in (%LIST%) do (
   if /i "%%m"=="lfm25-thinking" set "SRC=%A%\hf-specialized-2026\lfm25-thinking"
   if /i "%%m"=="functiongemma" set "SRC=%A%\agents\FunctionGemma_270M"
   if /i "%%m"=="qwen35-4b" set "SRC=%A%\coding\Qwen3.5_4B_Qwenputer"
+  if /i "%%m"=="bonsai-1bit" set "SRC=HOST"
   if not defined SRC (echo unknown model %%m & pause & exit /b 2)
+  if /i "!SRC!"=="HOST" (echo %%m: the host fetches it) else (
   ssh %O% %H% "mkdir -p ~/llm_card/%%m; test -f ~/llm_card/%%m/.copied" || (
     echo Copying !SRC! to the host once...
     scp %O% "!SRC!\*.safetensors" "!SRC!\*.json" %H%:llm_card/%%m/ || goto fail
@@ -26,6 +28,7 @@ for %%m in (%LIST%) do (
     if exist "!SRC!\merges.txt" scp %O% "!SRC!\merges.txt" %H%:llm_card/%%m/
     if exist "!SRC!\chat_template.jinja" scp %O% "!SRC!\chat_template.jinja" %H%:llm_card/%%m/
     ssh %O% %H% "touch ~/llm_card/%%m/.copied" || goto fail
+  )
   )
 )
 if exist "%~dp0sync_next.bundle" (copy /y "%~dp0sync_next.bundle" "%~dp0sync.bundle" >nul & del "%~dp0sync_next.bundle")

@@ -22,7 +22,7 @@ r8_speed, r8_ttft; ECC 0 / 0 except one r8_ttft step, VERIFIED_RESULTS.csv).
 | Diffusion Policy pusht 10 / 100 steps, SmolVLA tiny / base | PHYS lean | - | chained runs in segments that fit DRAM (ISA / card model; card: Diffusion 1 launch, SmolVLA base segmented NOT RUN; was 12948 launches), program cache (compile 229 s, prepare 40.6 s) |
 | PaddleOCR-VL 1.6 | PHYS r5x (text right, ECC) | - | rerun with calibrate_until; preprocessing on the card |
 | Bonsai 2 2B | ISA (T5 off on lean: its layers go TERNARY_GSC) | - | card run |
-| Bonsai 1-bit (MLX) | NOT SUPPORTED on lean (needs TMM BIN) | - | - |
+| Bonsai 1-bit (MLX) | ISA SIMULATED without BIN (2026-11-29): every MLX group's bias is -scale / 2, so the weights are +-scale / 2, TMM GSC's values (wformat tgsc, lossless); Bonsai-1.7B-mlx-1bit cos 0.9999 to fp32, ' Paris' | - | card: r8_more_models.cmd bonsai-1bit |
 | Ouro 1.4B, Dory 4B, MiniCPM-V | ISA | - | card: r8_llm.cmd ouro / dory (MiniCPM-V: no weights here) |
 | Qwen3.5-4B, LFM2-2.6B, LFM2.5-8B-A1B, gemma-4, SmolLM3, Phi-4-mini | SOURCE INTEGRATED | - | first card run |
 | ReasonLite 0.6B, FunctionGemma 270M | IMPLEMENTING | - | whole graph |
