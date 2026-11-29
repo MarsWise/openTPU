@@ -26,6 +26,15 @@ for f in config.json generation_config.json tokenizer_config.json chat_template.
 get tokenizer.json 695be7802a0e4b8a81048f0ff5ebb7fc811a0ba5a6be63dbb24deb5a81096f41 || exit 1
 get model.safetensors c9b9e3c4b3be50b576e6da8c02de1b4223614ffe131d812abf92bb84421f6217 || exit 1
 export PYTHONPATH=$R
+# DDR3 termination: drive 40 ohm / RTT_NOM 40 (tools/ddr_odt_apply.py) was the only sweep setting without ECC events
+# under load in both sweeps of 2026-11-29; MiniCPM-V ran clean with it. ODT=none leaves the build's values; the
+# preset is volatile and put back when this script ends.
+ODT=${ODT:-drv40_nom40}
+if [ "$ODT" != none ]; then
+  echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
+  "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }
+  trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
+fi
 export OTPU_PROG_CACHE=$HOME/otpu-cache/prog OTPU_IMG_CACHE=$HOME/otpu-cache/img
 export OTPU_PROG_CACHE_FREE_GB=5 OTPU_IMG_CACHE_FREE_GB=5; mkdir -p "$OTPU_PROG_CACHE" "$OTPU_IMG_CACHE"
 card() { "$P" -c "

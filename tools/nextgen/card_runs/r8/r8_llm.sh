@@ -13,6 +13,15 @@ git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git mer
 echo "== $(date +%H:%M:%S) $(git log --oneline -1 | cut -c1-90)"
 P=$HOME/hfref/bin/python; "$P" -c 'import tokenizers, numpy' 2>/dev/null || P=$R/.venv/bin/python
 export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
+# DDR3 termination: drive 40 ohm / RTT_NOM 40 (tools/ddr_odt_apply.py) was the only sweep setting without ECC events
+# under load in both sweeps of 2026-11-29; MiniCPM-V ran clean with it. ODT=none leaves the build's values; the
+# preset is volatile and put back when this script ends.
+ODT=${ODT:-drv40_nom40}
+if [ "$ODT" != none ]; then
+  echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
+  "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }
+  trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
+fi
 # the host's program / image caches (r8_ttft: TTFT 30 s cold -> 0.35-0.6 s warm; the same programs)
 export OTPU_PROG_CACHE=$HOME/otpu-cache/prog OTPU_IMG_CACHE=$HOME/otpu-cache/img
 export OTPU_PROG_CACHE_FREE_GB=5 OTPU_IMG_CACHE_FREE_GB=5; mkdir -p "$OTPU_PROG_CACHE" "$OTPU_IMG_CACHE"
