@@ -212,6 +212,10 @@ def main() -> int:
         print(f"TIMING inside the card calls ({prof['n']} launches, all frames): image write {prof['write']:.1f} s "
               f"({prof['write_b'] / 1e6:.0f} MB), program load {prof['load']:.1f} s, run to halt {prof['run']:.1f} s, "
               f"output read {prof['read']:.1f} s ({prof['read_b'] / 1e6:.0f} MB)", flush=True)
+    lp = board.__dict__.get("_otpu_load_prof") if board is not None else None
+    if lp and lp["n"]:
+        print(f"TIMING of the program loads ({lp['n']}): assemble + wait entries {lp['asm']:.1f} s, "
+              f"load_program (DRAM + IMEM writes, checks) {lp['load_program']:.1f} s", flush=True)
     print(PL.report(), flush=True)
     import subprocess
     try:

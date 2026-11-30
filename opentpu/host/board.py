@@ -1192,16 +1192,35 @@ class Board:
         of them, one per slice), assembled here, with their wait entries when the bitstream
         takes them (waits.entries: kept per program)."""
         from opentpu import isa as I
+        import time
+        t0 = time.perf_counter()
         multi = bool(progs) and isinstance(progs[0], (list, tuple))
         ps = list(progs) if multi else [progs]
-        words = [np.asarray(I.assemble(p), np.uint32) for p in ps]
-        entries = None
-        if self.waitc:
-            from opentpu import waits as W
-            D, S = (self._info or self.info())["D"], self.slices
-            entries = [W.entries(w, D, S, prog=p) for w, p in zip(words, ps)]
+        # a program is assembled (and its wait entries computed) once: a resident runner launches the same
+        # compiled programs again and again (YOLO26n: 510 launches of 101 programs a run), and both are
+        # pure functions of the program. The cache holds the program, so its id cannot be reused.
+        cache = self.__dict__.setdefault("_asm_cache", {})
+        key = id(progs)
+        hit = cache.get(key)
+        if hit is not None and hit[0] is progs:
+            words, entries = hit[1], hit[2]
+        else:
+            words = [np.asarray(I.assemble(p), np.uint32) for p in ps]
+            entries = None
+            if self.waitc:
+                from opentpu import waits as W
+                D, S = (self._info or self.info())["D"], self.slices
+                entries = [W.entries(w, D, S, prog=p) for w, p in zip(words, ps)]
+            if len(cache) >= 1024:
+                cache.pop(next(iter(cache)))
+            cache[key] = (progs, words, entries)
+        t1 = time.perf_counter()
         self.load_program(addr, words if multi else words[0],
                           entries if multi or entries is None else entries[0])
+        pf = self.__dict__.setdefault("_otpu_load_prof", {"asm": 0.0, "load_program": 0.0, "n": 0})
+        pf["asm"] += t1 - t0
+        pf["load_program"] += time.perf_counter() - t1
+        pf["n"] += 1
 
     def set_args(self, words) -> None:
         """The next runs' arguments ARG0..7 (CAPS bit25; R8..R15 at the start): only the words
