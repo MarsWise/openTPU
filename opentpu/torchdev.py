@@ -972,8 +972,9 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                 a, b = args
                 num = isinstance(b, (int, float)) and not isinstance(b, bool)
                 if num and fp(a) and a.numel() >= min_elems and (op != "div" or b != 0):
-                    sc, sh = {"add": (1.0, b), "sub": (1.0, -b), "rsub": (-1.0, b),
-                              "mul": (b, 0.0), "div": (1.0 / b, 0.0)}[op]
+                    # (lazily: an eager dict would divide 1.0 by b for an add of 0 -- MusicGen's sum() starts at 0)
+                    sc, sh = {"add": lambda: (1.0, b), "sub": lambda: (1.0, -b), "rsub": lambda: (-1.0, b),
+                              "mul": lambda: (b, 0.0), "div": lambda: (1.0 / b, 0.0)}[op]()
                     N = a.shape[-1]
                     y = runner.rows(E.affine, {"x": a.reshape(-1, N).contiguous().numpy()}, N,
                                     a=float(sc), b=float(sh))

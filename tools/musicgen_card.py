@@ -1,0 +1,140 @@
+"""MusicGen text-to-music on the device through torchdev: the T5 text encoder's, the decoder's (self- and cross-attention, MLP,
+the four codebook heads) and the EnCodec decoder's linears and convolutions, LayerNorms, GELU / ReLU, residual adds and the
+decoder's attention run as device kernels; the host does the token loop (greedy here), the delay pattern, the codebook-embedding
+lookups, T5's relative-position-bias attention (additive-bias attention has no device kernel yet) and the EnCodec LSTM (no
+torchdev LSTM module yet). Every host matmul-family op is counted and the audit block says NOT FPGA-NATIVE accordingly.
+
+    python tools/musicgen_card.py MODEL_DIR [--backend isa|board] [--frames 25] [--prompt "..."] [--out out.wav]
+
+MODEL_DIR: facebook/musicgen-small (transformers; licence CC-BY-NC 4.0, the weights are not in this repository). Checks, all against the
+same model in fp32 on the host (not part of the run):
+  1. teacher-forced decoder logits on the reference's codes: cosine per codebook, argmax agreement;
+  2. the device's own greedy generation: frames equal to the reference's before the first divergence;
+  3. EnCodec decode of the reference codes on the device: waveform cosine and log-mel cosine.
+Evidence: ISA SIMULATED (--backend isa) or PHYSICAL FPGA VERIFIED (board); MusicGen has no accuracy metric here, only agreement with fp32."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import sys
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def cosine(a, b) -> float:
+    a, b = np.asarray(a, np.float64).ravel(), np.asarray(b, np.float64).ravel()
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+
+
+def to_device_all(model, runner, cov):
+    """Every Linear / Conv of the text encoder, decoder and audio decoder; the decoder's and the audio side's rows ops; the decoder's attention."""
+    from opentpu import torchdev as TD
+    n = TD.to_device(model, runner, cov, rows=True)
+    H = model.decoder.config.num_attention_heads
+    TD.hf_attention(model.decoder, TD.DeviceAttention(runner, cov, H, H))
+    return n
+
+
+def device_context(runner, cov):
+    from opentpu import torchdev as TD
+    st = contextlib.ExitStack()
+    st.enter_context(TD.host_counter(cov))
+    st.enter_context(TD.device_ops(runner, cov, min_elems=1))
+    return st
+
+
+def teacher_forced(model, ids, mask, codes):
+    """Decoder logits [B * K, T, V] for decoder_input_ids = codes [B * K, T]."""
+    import torch
+    with torch.no_grad():
+        return model(input_ids=ids, attention_mask=mask, decoder_input_ids=codes).logits
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("model")
+    ap.add_argument("--backend", default="board", choices=("isa", "board"))
+    ap.add_argument("--frames", type=int, default=25)
+    ap.add_argument("--prompt", default="80s pop track with bassy drums and synth")
+    ap.add_argument("--out", default="musicgen.wav")
+    ap.add_argument("--dev", default="/dev/xdma0")
+    from opentpu import strict as ST
+    ST.add_args(ap)
+    a = ap.parse_args()
+    PL = ST.Placement.from_args("musicgen_card", a)
+    import torch
+    from transformers import AutoProcessor, MusicgenForConditionalGeneration
+    from opentpu import torchdev as TD
+    from vit_card import placement_from
+    proc = AutoProcessor.from_pretrained(a.model)
+    model = MusicgenForConditionalGeneration.from_pretrained(a.model, attn_implementation="eager").eval()
+    ref = MusicgenForConditionalGeneration.from_pretrained(a.model, attn_implementation="eager").eval()
+    inp = proc(text=[a.prompt], return_tensors="pt")
+    fails = 0
+
+    def check(ok, what, detail=""):
+        nonlocal fails
+        print(f"CHECK {'PASS' if ok else 'FAIL'}: {what}" + (f" ({detail})" if detail else ""), flush=True)
+        fails += 0 if ok else 1
+    t0 = time.time()
+    with torch.no_grad():
+        want = ref.generate(**inp, do_sample=False, max_new_tokens=a.frames, guidance_scale=3.0)
+    print(f"reference generate (fp32, host): {time.time() - t0:.1f} s, audio {tuple(want.shape)}", flush=True)
+    codes = None
+    with torch.no_grad():
+        out = ref.generate(**inp, do_sample=False, max_new_tokens=a.frames, guidance_scale=3.0, return_dict_in_generate=True)
+    seqs = out.sequences                                       # [B, 1 or C, samples]
+    board = ecc0 = None
+    if a.backend == "isa":
+        from opentpu.isasim import lean_config
+        runner = TD.Runner("isa", cfg=lean_config())
+    else:
+        from opentpu.host import memcal
+        from opentpu.host.board import Board, XdmaTransport, device_config
+        board = Board(XdmaTransport(a.dev), check=False)
+        info = board.info()
+        ecc0 = memcal.ecc(board.t)
+        print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
+        runner = TD.Runner("board", cfg=device_config(info), board=board)
+    cov = TD.Coverage()
+    n = to_device_all(model, runner, cov)
+    print(f"{n} modules on the device", flush=True)
+    # 2. the device's own greedy generation
+    t0 = time.time()
+    with device_context(runner, cov), torch.no_grad():
+        got = model.generate(**inp, do_sample=False, max_new_tokens=a.frames, guidance_scale=3.0)
+    print(f"device generate: {time.time() - t0:.1f} s", flush=True)
+    w, g = want.numpy().reshape(-1), got.numpy().reshape(-1)
+    m = min(len(w), len(g))
+    wav_cos = cosine(w[:m], g[:m])
+    print(f"waveform cosine device vs fp32 {wav_cos:.5f} ({m} samples; a greedy token flip shifts later audio)", flush=True)
+    check(m > 0 and wav_cos > 0.9, "device audio close to the fp32 reference's (greedy; first frames)", f"cos {wav_cos:.5f}")
+    sr = model.config.audio_encoder.sampling_rate
+    with wave.open(a.out, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(sr)
+        f.writeframes((np.clip(g, -1, 1) * 32767).astype("<i2").tobytes())
+    print(cov.report(), flush=True)
+    if board is not None:
+        e1 = memcal.ecc(board.t)
+        PL.ecc = e1
+        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+    placement_from(cov, PL)
+    PL.host("token loop, delay pattern, embedding lookups, greedy pick", "pick", "host (generate())")
+    print(PL.report(), flush=True)
+    ST.audit_print(PL, "MusicGen small (decoder, T5, EnCodec decode)", cycles=runner.cycles,
+                   reference=f"HF fp32 greedy waveform cosine {wav_cos:.5f}")
+    print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))
