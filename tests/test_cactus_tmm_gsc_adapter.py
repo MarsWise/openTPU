@@ -52,7 +52,7 @@ module tb;
  always @(posedge clk) if (lw_we) lut[8*lw_a +: 8] <= lw_d;  // the MXU's copies
  integer block;
  always #5 clk=~clk;
- otpu_tmm_gsc #(.D(128)) dut(clk,rst,start,go,cmd,rdy,done,m_start,m_go,m_cmd,m_rdy,m_done,lw_we,lw_a,lw_d);
+ otpu_tmm_gsc #(.D(128), .PIPE(1'b0)) dut(clk,rst,start,go,cmd,rdy,done,m_start,m_go,m_cmd,m_rdy,m_done,lw_we,lw_a,lw_d);
  task automatic send(input [7:0] flags, input [31:0] w1,w2,w3,w4,w5,w6,w7);
   begin
    wait(rdy); @(negedge clk);
