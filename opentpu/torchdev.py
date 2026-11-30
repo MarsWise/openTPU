@@ -57,7 +57,10 @@ def run_on_board(board, comp, img, out: str = "y"):
     t2 = time.perf_counter()
     st = board.run(timeout=60.0)
     t3 = time.perf_counter()
-    dram = img.copy()
+    # collect() reads only the outputs' words, all below `top`: a copy of the whole DRAM image (img.copy(): 2 GiB on the
+    # card's Config, ~0.24 s of memcpy a launch) was the cost of every launch -- YOLO26n's 28 s a frame against
+    # 0.25 s of card time (2026-11-30 card run: the output-read phase 121 s of 510 launches, 237 ms each)
+    dram = np.zeros(top, np.uint8)
     for a, addr in comp.layout.params.values():
         if isinstance(a, Output):
             n = 4 * int(np.prod(a.shape))
