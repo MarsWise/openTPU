@@ -250,7 +250,9 @@ def main() -> int:
         img = g.image()
         g.consts.clear()                                # (in the image now)
         ops, g.ops = g.ops, []
+        n_ops = len(ops)
     else:
+        n_ops = None                                    # a plan cache hit: no ops, the plan's own count below
         img = RG.dense_image(hit["img"])
         img_t, seed_t = hit["out"], hit["seed"]
     RG.Graph.put(None, img, seed_t, np.array([a.seed], np.uint32).view(np.float32))
@@ -318,7 +320,8 @@ def main() -> int:
         raw = board.read(t_.addr, 4 * t_.H * t_.W * t_.C).view(np.float32)
         out = raw.reshape(t_.H * t_.W, t_.C)
     wall = time.time() - t0
-    P.device("programs (CLIP, VRAND noise, UNet, sampler steps, decoder)", len(ops))
+    P.device("programs (CLIP, VRAND noise, UNet, sampler steps, decoder)",
+             n_ops if n_ops is not None else int(st["programs"]))
     P.host("image read back, PNG written", "io")
     im = out.reshape(a.size, a.size, 3)
     to_png(a.out, im)
