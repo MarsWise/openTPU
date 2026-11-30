@@ -145,6 +145,8 @@ def audit_print(pl: "Placement", model: str, ecc=None, cycles: int = 0, referenc
                                 cwd=str(Path(__file__).resolve().parents[1])).stdout.strip() or "unknown"
     except OSError:
         commit = "unknown"
+    if ecc is None:                         # a tool that checked the counters left them on the record
+        ecc = getattr(pl, "ecc", None)
     a = audit(pl, model, build, commit, transfers, cycles, ecc, reference)
     print("=== FPGA-ONLY AUDIT (operator counts; see opentpu/strict.py audit)\n" + audit_text(a), flush=True)
     return a

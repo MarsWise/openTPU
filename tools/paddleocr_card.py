@@ -125,6 +125,7 @@ def main(argv=None) -> int:
             fails += 1
     PL.device("tower (27 layers), projector, decoder (18 layers)", 1)
     print(PL.report(), flush=True)
+    ST.audit_print(PL, "PaddleOCR-VL", reference="reference text and ids (CHECK lines above)")
     print(f"\nRESULT: {'PASS' if not fails else 'FAIL'} ({fails} of {len(inputs)} failed)", flush=True)
     return 1 if fails else 0
 
@@ -152,6 +153,7 @@ def _device(a, cfg, W, PD, tok, vb, db, memcal, patches, gh, gw, ref_rows, ref_i
         ok_rows = c.mean() >= 0.995 and c.min() >= 0.85
         ok_text = text == ref_text and ids == ref_ids
         ok_ecc = all(e is None or all(x == 0 for ch in e for x in ch) for e in (e_vis, e_after))
+        PL.ecc = e_after if e_after is not None else None
         print(f"   device ({a.backend}): {text!r}; vision {t_vis:.1f} s, decoder {t_dec:.1f} s (wall)",
               flush=True)
         print(f"   image rows vs reference: cos mean {c.mean():.5f} min {c.min():.5f} "

@@ -152,6 +152,10 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
         wformat="int8", cos_min=0.995, out=print, experts=None, head_format=None) -> int:
     """The checks of this file's head on one engine; the number that failed."""
     from opentpu.llm.qwen3 import Engine
+    global _PL
+    if _PL is None:                             # called as a library (the tests): a record of its own
+        from opentpu import strict as _S
+        _PL = _S.Placement("llm_card", "")
     fails = 0
 
     def check(ok, what, detail=""):
@@ -207,6 +211,7 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
                   f"{(new - 1) / dt:.2f} tok/s; text {decode(ids[1:] + toks)!r}")
         if ecc:
             e1 = ecc(eng)
+            _PL.ecc = e1 if e1 else None
             check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)",
                   f"{e0} -> {e1}")
     finally:
@@ -268,6 +273,7 @@ def main() -> int:
                 a.wformat, a.cos, out=lambda s: print(s, flush=True), experts=a.experts,
                 head_format=a.head_format)
     print(_PL.report(), flush=True)
+    ST.audit_print(_PL, name, reference="fp32 reference logits (check; see the CHECK lines above)")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 

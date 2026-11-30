@@ -154,6 +154,7 @@ def main() -> int:
         PL.device("device-picked decode (ARGMAX program a token)", len(got))
         if ecc is not None:
             e1 = ecc()
+            PL.ecc = e1
             check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)",
                   f"{e0} -> {e1}")
     finally:
@@ -161,6 +162,7 @@ def main() -> int:
         if close is not None:
             close()
     print(PL.report(), flush=True)
+    ST.audit_print(PL, "Needle", reference="the README's token list (CHECK lines above)")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 

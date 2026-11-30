@@ -248,9 +248,11 @@ def main() -> int:
             check(first >= min(len(rt), 8), "greedy tokens equal to the reference's (its first 16; 8 at least)",
                   f"equal up to {first} of {len(rt)}; reference {sp.Decode([t for t in rt if t not in (EOS, IM_END)])!r}")
         e1 = memcal.ecc(board.t)
+        PL.ecc = e1
         check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)", f"{e0} -> {e1}")
     PL.device("graph programs (the whole T_max chain)", 1)
     print(PL.report(), flush=True)
+    ST.audit_print(PL, "Needle 3", reference="greedy tokens vs the reference (CHECK lines above)")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
