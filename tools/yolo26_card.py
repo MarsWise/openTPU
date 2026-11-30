@@ -186,6 +186,17 @@ def main() -> int:
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
+    import subprocess
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True,
+                                cwd=str(Path(__file__).resolve().parents[1])).stdout.strip()
+    except OSError:
+        commit = "unknown"
+    print("=== FPGA-ONLY AUDIT (operator counts; see opentpu/strict.py audit)\n" + ST.audit_text(ST.audit(
+        PL, "yolo26n (HF export, end-to-end head)", "16b4564a-lean (as built; CFG 81dc3958)", commit,
+        cycles=dr.L.cycles if dr is not None else 0,
+        ecc=e1 if board is not None else None,
+        reference=f"onnxruntime: max |dp| {max(dps):.4f}, logits cosine min {min(cosl):.5f}")), flush=True)
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 

@@ -94,6 +94,47 @@ class Placement:
         return "\n".join(lines)
 
 
+def _host_count(what: str) -> int:
+    """'Reshape x12 -- ...' style steps count x12 operators; a plain step counts one."""
+    import re
+    m = re.search(r"\bx(\d+)\b", what)
+    return int(m.group(1)) if m else 1
+
+
+def audit(pl: "Placement", model: str, build: str = "", commit: str = "", transfers: str = "",
+          cycles: int = 0, ecc=None, reference: str = "NOT RUN") -> dict:
+    """The per-model audit block of the r8 master task (strict FPGA-only completion criteria).
+
+    Counts are OPERATORS (device programs / host steps), not MACs. A model is FPGA-native only when
+    HOST COMPUTE OPERATORS = 0, CPU FALLBACK = 0 and coverage = 100 %; data movement and control
+    steps are listed apart and never counted as compute. ecc must be a list of (corrected, uncorrected)
+    pairs; anything nonzero marks the result NOT TRUSTED.
+    """
+    dev = sum(pl.devs.values())
+    hc = sum(_host_count(w) for w, k, _ in pl.hosts if k in ("compute", "pick"))
+    ctl = sum(_host_count(w) for w, k, _ in pl.hosts if k in ("control", "text", "io"))
+    chk = sum(_host_count(w) for w, k, _ in pl.hosts if k == "check")
+    total = dev + hc
+    cov = (100.0 * dev / total) if total else 0.0
+    ecc_ok = ecc is not None and all(int(a) == 0 and int(b) == 0 for a, b in ecc)
+    strict = "PASS" if (hc == 0 and dev > 0) else "FAIL"
+    native = hc == 0 and dev > 0 and ecc_ok
+    res = {"MODEL": model, "HARDWARE BUILD": build, "HOST COMMIT": commit,
+           "TOTAL GRAPH OPERATORS": total, "FPGA COMPUTE OPERATORS": dev,
+           "HOST COMPUTE OPERATORS": hc, "CPU FALLBACK": hc,
+           "FPGA COMPUTE COVERAGE": f"{cov:.1f}%",
+           "HOST CONTROL/IO/TEXT STEPS (not compute)": ctl, "CHECK STEPS (not in the run)": chk,
+           "HOST-DEVICE TRANSFERS": transfers or "not recorded", "DEVICE CYCLES": int(cycles),
+           "ECC": "unknown" if ecc is None else ("0/0" if ecc_ok else f"NONZERO {ecc}: NOT TRUSTED"),
+           "STRICT FPGA-ONLY": strict, "REFERENCE VALIDATION": reference,
+           "RESULT": "FPGA-NATIVE" if native else ("NOT TRUSTED" if ecc is not None and not ecc_ok else "NOT FPGA-NATIVE")}
+    return res
+
+
+def audit_text(a: dict) -> str:
+    return "\n".join(f"{k}: {v}" for k, v in a.items())
+
+
 def guard(main, *args) -> int:
     """Run a tool's main(); a refused host step exits 2 with the reason (never a silent fallback)."""
     try:
