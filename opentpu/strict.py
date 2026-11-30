@@ -135,6 +135,21 @@ def audit_text(a: dict) -> str:
     return "\n".join(f"{k}: {v}" for k, v in a.items())
 
 
+def audit_print(pl: "Placement", model: str, ecc=None, cycles: int = 0, reference: str = "NOT RUN",
+                build: str = "16b4564a-lean (as built; CFG 81dc3958)", transfers: str = "") -> dict:
+    """Print the audit block with the host commit read from git (a tool's last lines before RESULT)."""
+    import subprocess
+    from pathlib import Path
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True,
+                                cwd=str(Path(__file__).resolve().parents[1])).stdout.strip() or "unknown"
+    except OSError:
+        commit = "unknown"
+    a = audit(pl, model, build, commit, transfers, cycles, ecc, reference)
+    print("=== FPGA-ONLY AUDIT (operator counts; see opentpu/strict.py audit)\n" + audit_text(a), flush=True)
+    return a
+
+
 def guard(main, *args) -> int:
     """Run a tool's main(); a refused host step exits 2 with the reason (never a silent fallback)."""
     try:

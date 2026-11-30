@@ -300,6 +300,7 @@ def main() -> int:
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
+    ST.audit_print(PL, "Kokoro 82M", ecc=(e1 if ecc0 is not None else None))
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 

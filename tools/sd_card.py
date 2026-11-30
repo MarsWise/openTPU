@@ -356,6 +356,7 @@ def main() -> int:
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     print(P.report(), flush=True)
+    ST.audit_print(P, "Stable Diffusion 1.5 LCM-LoRA + TAESD", ecc=(e1 if ecc0 is not None else None))
     bad = P.refused()
     check(not bad, "strict FPGA placement: nothing refused by the mode", f"mode {P.level or 'off'}")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
