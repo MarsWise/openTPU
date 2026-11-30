@@ -144,13 +144,13 @@ def main() -> int:
         worst = max(worst, w_)
         for lst, d in ((dets_ref, dref), (dets_dev, ddev)):
             for x0, y0, x1, y1, s, c in d:
-                lst.append({"image_id": iid, "category_id": cats[c], "score": s,
-                            "bbox": [x0 / r, y0 / r, (x1 - x0) / r, (y1 - y0) / r]})
+                lst.append({"image_id": iid, "category_id": cats[c], "score": float(s),
+                            "bbox": [float(x0 / r), float(y0 / r), float((x1 - x0) / r), float((y1 - y0) / r)]})
         print(f"{i + 1}/{len(ids)} {info['file_name']}: logits cosine {cosl[-1]:.5f}, "
               f"detections matched {h:.2f} of {n_}, max box diff {w_:.1f} px, "
               f"{(time.time() - t0) / (i + 1):.1f} s/image", flush=True)
     if a.out:
-        json.dump({"ref": dets_ref, "dev": dets_dev}, open(a.out, "w"))
+        json.dump({"ref": dets_ref, "dev": dets_dev}, open(a.out, "w"), default=float)
     maps = {}
     for name, dets in (("onnxruntime", dets_ref), (a.backend, dets_dev)):
         if not dets:

@@ -33,18 +33,13 @@ class Launcher:
         if self.board is None:
             from .runtime import run
             return run(comp, imgs, "isa").outputs
-        b, img = self.board, imgs[0]
-        b.write(0, img)
-        at = -(-(len(img) + (1 << 20)) // 4096) * 4096
-        b.load(at, comp.programs[0])
-        st = b.run()
+        # the card path every other model uses (torchdev.run_on_board): the image up to its last placed byte,
+        # the program above it, the outputs read back into the DRAM image and assembled by `collect`
+        from .torchdev import run_on_board
+        names = [n for n, (a, _) in comp.layout.params.items() if isinstance(a, Output)]
+        out, st = run_on_board(self.board, comp, imgs[0], out=names[0])
         self.cycles += int(st.get("cycles", 0))
-        out = {}
-        for name, (a, addr) in comp.layout.params.items():
-            if isinstance(a, Output):
-                n = int(np.prod(a.shape))
-                out[name] = np.asarray(b.read(addr, 4 * n)).view(np.float32).reshape(a.shape).copy()
-        return out
+        return {names[0]: out}
 
 
 def conv_macs(n: O.Node, g: O.Graph) -> int:

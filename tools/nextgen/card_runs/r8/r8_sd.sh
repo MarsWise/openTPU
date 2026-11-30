@@ -54,6 +54,10 @@ for _ in 1 2 3 4 5 6; do
     *"No module named"*) m=$(echo "$e" | sed -n "s/.*No module named '\([A-Za-z0-9_]*\).*/\1/p"); pk=$m
       case "$m" in PIL) pk=Pillow;; yaml) pk=pyyaml;; esac
       echo "   diffusers needs $m: installing $pk (no deps)"; "${P%/python}/pip" install -q --no-deps "$pk" || break;;
+    *"distribution was not found"*) m=$(echo "$e" | sed -n "s/.*The '\([A-Za-z0-9_.-]*\)' distribution.*/\1/p")
+      [ -n "$m" ] || break
+      echo "   diffusers needs the package metadata of $m: installing it and its small dependencies (no deps)"
+      for pk in "$m" urllib3 idna certifi charset-normalizer; do "${P%/python}/pip" install -q --no-deps "$pk" || true; done;;
     "") break;;
     *) break;;
   esac
