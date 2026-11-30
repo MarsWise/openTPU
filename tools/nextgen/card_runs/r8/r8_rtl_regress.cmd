@@ -2,7 +2,8 @@
 rem Claude: the full test suite (3 600+ tests, the RTL ones on Verilator) of rtl_src.tar.gz's tree (git archive of one commit) in a
 rem Linux: WSL when it has verilator and python3 (as it is, no Docker), else a container with Docker
 rem Desktop. The regression the cloud sandbox (2 CPUs) cannot finish.
-rem   r8_rtl_regress.cmd [workers]       default 8 parallel pytest workers, at most one per 2 GiB the container has
+rem   r8_rtl_regress.cmd [workers] ["pytest args"]   default 8 parallel pytest workers, at most one per 2 GiB the container has;
+rem   one test again: r8_rtl_regress.cmd 1 "tests/test_perf.py::test_attention_layer_near_roofline"
 rem   (Docker Desktop: Settings, Resources, Memory; 16 GiB or more for 8 workers)
 rem Needs internet for pip (numpy, pytest, pytest-xdist, in a venv); Docker only without WSL verilator.
 rem The image: verilator/verilator:v5.046 (the version the tests were run with), else :latest.
@@ -10,6 +11,7 @@ rem Results in rtlreg\ beside this script: regress.log, summary.txt, junit.xml. 
 rem No card, no FPGA, no host 192.168.0.157: this machine's CPUs only.
 setlocal
 set "N=%~1"
+set "RA=%~2"
 if "%N%"=="" set "N=8"
 set "W=%~dp0rtlreg"
 if not exist "%~dp0rtl_src.tar.gz" (echo no rtl_src.tar.gz beside this script & pause & exit /b 1)
@@ -27,7 +29,7 @@ set "WW="
 for /f "usebackq delims=" %%P in (`wsl -e wslpath -a "%W%"`) do set "WW=%%P"
 if not defined WW goto docker
 echo === WSL: %N% workers, results in %W% (the progress also in regress.log)
-wsl -e bash -c "tr -d '\r' < '%WW%/r8_rtl_regress.sh' > /tmp/otpu_regress.sh && REGRESS_W='%WW%' bash /tmp/otpu_regress.sh %N%"
+wsl -e bash -c "tr -d '\r' < '%WW%/r8_rtl_regress.sh' > /tmp/otpu_regress.sh && REGRESS_W='%WW%' REGRESS_ARGS='%RA%' bash /tmp/otpu_regress.sh %N%"
 set RC=%errorlevel%
 goto done
 :docker
@@ -48,7 +50,7 @@ if not defined IMG (
 )
 if not defined IMG (echo cannot get a Verilator image: check the internet / Docker Hub sign-in & pause & exit /b 1)
 echo === image %IMG%, %N% workers; the container's progress is also in %W%\regress.log
-docker run --rm -v "%W%:/w" --entrypoint bash %IMG% -c "tr -d '\r' < /w/r8_rtl_regress.sh > /tmp/r.sh && bash /tmp/r.sh %N%"
+docker run --rm -v "%W%:/w" --entrypoint bash %IMG% -c "tr -d '\r' < /w/r8_rtl_regress.sh > /tmp/r.sh && REGRESS_ARGS='%RA%' bash /tmp/r.sh %N%"
 set RC=%errorlevel%
 :done
 echo.
