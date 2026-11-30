@@ -69,6 +69,8 @@ class DeviceRun:
         self._att_in: dict = {}                              # chain id -> (q^T, k) seen at the first MatMul
         self._chain = {x.outputs[0]: c for c in self.attn.values() for x in c["nodes"][:-1]}
         self.fused = O.fuse_silu(g) if silu else {}
+        self.relu = O.fuse_relu(g)               # conv output -> its Relu node (fused into the epilogue)
+        self.relu_out = {r.outputs[0] for r in self.relu.values()}
         self.sig = {s.outputs[0] for s, _ in self.fused.values()}
         self.mul = {m.outputs[0]: c for c, (_, m) in self.fused.items()}
         self.device_macs = 0
@@ -78,12 +80,13 @@ class DeviceRun:
         self.total_macs = sum(conv_macs(n, g) for n in g.nodes if n.op == "Conv")
 
     def hooks(self) -> dict:
-        h = {"Conv": self._conv, "Sigmoid": self._sigmoid, "Mul": self._mul}
+        h = {"Conv": self._conv, "Sigmoid": self._sigmoid, "Mul": self._mul, "Relu": self._relu}
         if self.ops:
             h.update({"MatMul": self._matmul, "Transpose": self._transpose})
             h.update({"Add": self._bin, "Sub": self._bin, "Div": self._bin, "MaxPool": self._maxpool,
                       "Resize": self._resize, "Softmax": self._softmax, "ReduceMax": self._reducemax,
-                      "TopK": self._topk, "GatherElements": self._gather})
+                      "TopK": self._topk, "GatherElements": self._gather,
+                      "GlobalAveragePool": self._gap, "Gemm": self._gemm})
         return h
 
     def kind(self, n) -> str | None:
@@ -111,7 +114,7 @@ class DeviceRun:
         if self.kind(n) is None:
             self.host_ops[f"Conv groups {grp} k{k}"] = self.host_ops.get(f"Conv groups {grp} k{k}", 0) + 1
             return None
-        act = "silu" if n.outputs[0] in self.fused else "none"
+        act = "silu" if n.outputs[0] in self.fused else ("relu" if n.outputs[0] in self.relu else "none")
         xh = np.transpose(x[0], (1, 2, 0))
         bias = np.zeros(co, np.float32) if b is None else b
         if grp == 1:
@@ -138,6 +141,48 @@ class DeviceRun:
         if key not in self._wcache:
             self._wcache[key] = Weight(C.pack_conv_weight(w, self.cfg.D), fmt="int8")
         return self._wcache[key]
+
+    def _relu(self, n, a):
+        if n.outputs[0] in self.relu_out:                  # ran in the conv's epilogue
+            self._count("Relu fused into a convolution's epilogue")
+            return a[0]
+        if not self.ops:
+            return None
+        from .kernels import eltwise as E
+        x = a[0]
+        N = self._rows_of(int(x.size))
+        out = self.L.R.rows(E.unary, {"x": np.ascontiguousarray(x.reshape(-1, N), np.float32)}, N, fn="relu")
+        self._count("Relu (VPU eltwise)")
+        return out.reshape(x.shape).astype(np.float32)
+
+    def _gap(self, n, a):
+        from .kernels import eltwise as E
+        x = a[0]
+        if x.ndim != 4 or x.shape[0] != 1:
+            return None
+        _, c, h, w = x.shape
+        out = self.L.R.rows(E.row_mean, {"x": np.ascontiguousarray(x.reshape(c, h * w), np.float32)}, h * w, out_cols=1)
+        self._count("GlobalAveragePool (VPU row mean)")
+        return out.reshape(1, c, 1, 1).astype(np.float32)
+
+    def _gemm(self, n, a):
+        """y = x W^T + b with the MXU (kernels/linear.py): the classifier of a CNN (transB 1, alpha = beta = 1)."""
+        from .kernels import linear as LK
+        at = n.attrs
+        x, w = a[0], a[1]
+        if at.get("transA", 0) or not at.get("transB", 0) or at.get("alpha", 1.0) != 1.0 or at.get("beta", 1.0) != 1.0 \
+                or x.shape[0] != 1:
+            return None
+        N, K = w.shape
+        b = np.zeros(N, np.float32) if len(a) < 3 or a[2] is None else a[2].astype(np.float32)
+        key = n.outputs[0]
+        if key not in self._wcache:
+            self._wcache[key] = Weight(LK.pack_weight(w.astype(np.float32), self.cfg.D), fmt="int8")
+        out = self.L(LK.linear, x=Input(LK.pad_rows(np.ascontiguousarray(x, np.float32), self.cfg.D)),
+                     w=self._wcache[key], b=Input(b), y=Output((1, N)), M=1, K=K, N=N)["y"]
+        self._count("Gemm (MXU linear)")
+        self.device_macs += int(N * K)
+        return out.reshape(1, N).astype(np.float32)
 
     def _sigmoid(self, n, a):
         if n.outputs[0] in self.sig:                      # the SiLU ran in the conv's epilogue
@@ -384,6 +429,15 @@ class DeviceRun:
             return "attention steps inside the sdpa launch"
         if n.op in ("Add", "Sub", "Mul", "Div"):
             return f"{n.op} (VPU eltwise)"
+        if n.op == "Relu":
+            return "Relu (VPU eltwise)"
+        if n.op == "GlobalAveragePool":
+            sh = g.shapes[n.inputs[0]]
+            return "GlobalAveragePool (VPU row mean)" if len(sh) == 4 and sh[0] == 1 else None
+        if n.op == "Gemm":
+            ok = at.get("transB", 0) and not at.get("transA", 0) and at.get("alpha", 1.0) == 1.0 \
+                and at.get("beta", 1.0) == 1.0 and g.shapes[n.inputs[0]][0] == 1
+            return "Gemm (MXU linear)" if ok else None
         if n.op == "MaxPool":
             k, st, pd = at["kernel_shape"], at.get("strides", [1, 1]), at.get("pads", [0, 0, 0, 0])
             ok = g.shapes[n.inputs[0]][0] == 1 and k[0] == k[1] and st[0] == st[1] and len(set(pd)) == 1 \
@@ -426,7 +480,8 @@ class DeviceRun:
                     key = "Conv (MXU conv2d)" if k == "mxu" else "Conv (VPU depthwise2d)"
                     dev[key] = dev.get(key, 0) + 1
                 continue
-            if n.op == "Sigmoid" and n.outputs[0] in self.sig or (n.op == "Mul" and n.outputs[0] in self.mul):
+            if n.op == "Sigmoid" and n.outputs[0] in self.sig or (n.op == "Mul" and n.outputs[0] in self.mul) \
+                    or n.outputs[0] in self.relu_out:
                 continue
             k = self.op_key(n)
             if k is not None:
@@ -434,9 +489,12 @@ class DeviceRun:
                 continue
             cnt[n.op] = cnt.get(n.op, 0) + 1
         dev["SiLU fused into a convolution's epilogue"] = len(self.fused)
+        if self.relu:
+            dev["Relu fused into a convolution's epilogue"] = len(self.relu)
         for k, v in dev.items():
             PL.device(k, v)
-        compute = {"Add", "Sub", "Div", "Mul", "Sigmoid", "MatMul", "Softmax", "ReduceMax", "TopK", "MaxPool"}
+        compute = {"Add", "Sub", "Div", "Mul", "Sigmoid", "MatMul", "Softmax", "ReduceMax", "TopK", "MaxPool", "Relu",
+                   "GlobalAveragePool", "Gemm"}
         for op, c in sorted(cnt.items()):
             kind = "compute" if op in compute else "control"
             PL.host(f"{op} x{c}", kind, "host numpy (onnx_cnn.run); " +

@@ -52,3 +52,9 @@ preserved as historical context.
 - Targeted integration-time checks passed, but the full suite was not rerun after the 100-commit
   merge. Current-session TMM selected checks and remaining full-suite status are recorded in
   `PROGRESS.md`.
+
+## 2026-11-30 upstream check (git ls-remote / fetch from the container, read-only)
+- FeSens/openTPU main HEAD d84db55712aba0d40811d7762cb052f05d55b7e5 (merge of PR #11 fix-labels, 2026-11-11). Unchanged since the d84db557 already analysed
+  (60 conflicts, deferred); 75 commits after the last reviewed snapshot f237dab2. No newer upstream commit exists today.
+- Branches seen with ls-remote include act-wreg, act-wreg2, autodecode, b-card-note (not inspected in detail). Integration of d84db557 stays DEFERRED: a selective port needs the user's decision on the
+  branch and a full regression on the merged tree. Nothing was pushed to or opened against FeSens/openTPU.

@@ -16,7 +16,7 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | PaddleOCR-VL | PARTIAL | text == reference by history; throughput NOT MEASURED; 2 tests passed this session |
 | LFM3-Omni | PARTIAL | text decoder only (8.26 tok/s PHYS); audio encoder, vision, depth decoder, speech: PLANNED |
 | Stable Diffusion 1.5 LCM-LoRA + TAESD 512 px | PARTIAL | PHYS pass, 43.8 s, 5.84 G cycles, ECC 0/0, strict audit 43,187 programs; diffusers reference NOT RUN; cache-hit crash fixed (SOFTWARE VERIFIED, card NOT RUN); 256/768/1024 px, other steps/seeds NOT RUN |
-| Kokoro 82M | PARTIAL | weights present, tool exists with the audit block; full graph (text encoder, duration, F0, decoder, vocoder) NOT verified; no RTF |
+| Kokoro 82M | DONE (PHYS, ECC 0/0; historical, not rerun on the current HEAD) | whole graph A+B on the card (every model operation on the device; host: phonemes to ids, voice row, rounding of the durations, seed): durations equal to hexgrad's modules, F0/N cos 0.99999, log-mel cos 0.9945 / 0.9931 (2 phrases), RTF 1.65 on a plan-cache miss, 2.5 s for 1.52 s audio on a hit (ebfd5770, 16b4564a-lean); the new audit block has NOT been printed by a card run yet; FINAL_STATUS before this edit wrongly said the graph was not verified |
 | Woof | PARTIAL | prefix pass 8 blocks ISA cos 0.99977; frame loop, flow head, SEANet decoder NOT DONE |
 | MusicGen-small | PARTIAL | one decoder layer ISA cos 0.99999; T5, 4-codebook delay pattern, CFG, sampling, EnCodec NOT DONE (CC-BY-NC licence noted) |
 | Cactus Whistle, Mirage | BLOCKED | weights only; no reference implementation source |

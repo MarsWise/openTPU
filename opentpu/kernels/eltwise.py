@@ -175,6 +175,21 @@ def softmax(x, y, M: int, N: int):
 
 
 @ol.jit
+def row_mean(x, y, M: int, N: int):
+    """y [M, 1] = the mean of each row of x [M, N] (a global average pool's channels)."""
+    R = rows_a_tile(N + 1, 2)
+    t = ol.empty([R, N])
+    o = ol.empty([R, 1])
+    for m0 in range(0, M, R):
+        n = min(R, M - m0)
+        v = t[0:n, :]
+        ol.load(x[m0:m0 + n, :], out=v)
+        ov = o[0:n, :]
+        ov.set((ol.sum(v, axis=1) * (1.0 / N))[:, None])
+        ol.store(y[m0:m0 + n, :], ov)
+
+
+@ol.jit
 def row_max(x, y, M: int, N: int):
     """y [M, 1] = the maximum of each row of x [M, N] (a max-pool's windows)."""
     R = rows_a_tile(N + 1, 2)

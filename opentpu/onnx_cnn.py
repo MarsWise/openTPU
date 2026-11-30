@@ -61,6 +61,22 @@ def load(path: str, batch: int = 1) -> Graph:
                  {"opset": m.opset_import[0].version, "producer": m.producer_name})
 
 
+def fuse_relu(g: Graph) -> dict:
+    """{conv output name: relu node}: Conv -> Relu with the conv's output read by nothing else."""
+    uses = {}
+    for n in g.nodes:
+        for i in n.inputs:
+            uses.setdefault(i, []).append(n)
+    prod = {o: n for n in g.nodes for o in n.outputs}
+    out = {}
+    for n in g.nodes:
+        if n.op == "Relu":
+            pc = prod.get(n.inputs[0])
+            if pc is not None and pc.op == "Conv" and len(uses[n.inputs[0]]) == 1:
+                out[n.inputs[0]] = n
+    return out
+
+
 def fuse_silu(g: Graph) -> dict:
     """{conv output name: (sigmoid node, mul node)}: Conv -> Sigmoid, Mul(conv out, sigmoid out)
     with the conv's output read by nothing else."""
@@ -208,6 +224,20 @@ def _op(n: Node, a: list):
         return _softmax(a[0], at.get("axis", -1)).astype(np.float32)
     if t == "MaxPool":
         return _maxpool(a[0], at)
+    if t == "Relu":
+        return np.maximum(a[0], 0).astype(np.float32)
+    if t == "GlobalAveragePool":
+        return a[0].mean(axis=tuple(range(2, a[0].ndim)), keepdims=True).astype(np.float32)
+    if t == "Flatten":
+        ax = at.get("axis", 1)
+        return a[0].reshape(int(np.prod(a[0].shape[:ax])), -1)
+    if t == "Gemm":
+        x, w = a[0], a[1]
+        y = (x.T if at.get("transA", 0) else x) @ (w.T if at.get("transB", 0) else w)
+        y = at.get("alpha", 1.0) * y
+        if len(a) > 2 and a[2] is not None:
+            y = y + at.get("beta", 1.0) * a[2]
+        return y.astype(np.float32)
     if t == "Resize":
         return _resize_nearest(a[0], a[2] if len(a) > 2 and a[2] is not None and a[2].size else None,
                                a[3] if len(a) > 3 else None)
@@ -236,6 +266,8 @@ DEVICE = {
     "Mul": "VPU epilogue (SiLU) or eltwise",
     "Add": "VPU epilogue residual / eltwise",
     "MaxPool": "VPU (kernels/conv.py max pool)",
+    "Relu": "VPU (fused into the conv epilogue, or eltwise)", "GlobalAveragePool": "VPU row mean",
+    "Flatten": "layout (a view)", "Gemm": "MXU (kernels/linear.py)",
     "Resize": "copy_rows (nearest x2)",
     "Concat": "channel slice written by the producer (cnngraph) or a row copy",
     "Slice": "channel slice: a view of the producer's buffer (a C2f / C3k2 half)",
