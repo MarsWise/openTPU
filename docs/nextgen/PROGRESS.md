@@ -1066,3 +1066,8 @@ separate confirmation before any PCIe-changing operation.
 - Cause: run_on_board copied the whole DRAM image (img.copy()) after every launch; fixed (reads outputs into a `top`-sized buffer).
 - 5 frames, 510 launches: image write 0.7 s, program load 9.1 s, run to halt 1.3 s, output read 0.4 s (was 121.1 s). mAP50-95 board 0.4383 vs onnxruntime 0.4435, detections >0.25 found 1.000, ECC 0/0.
 - Still NOT FPGA-NATIVE: 43 host compute operators (81.5 % by operators). Next cost: program load 1.8 s/frame (assemble + wait entries now cached per program; split reported by tools/yolo26_card.py).
+
+## 2026-11-30 YOLO26n: the operators between the convolutions moved onto the device kernels (ISA SIMULATED, card run pending)
+- onnx_device.DeviceRun(ops=True, default): Add/Sub/Mul/Div (eltwise.binary / affine), MaxPool (conv.maxpool2d), nearest x2 Resize (conv.upsample2x), Softmax (new eltwise.softmax), ReduceMax (eltwise.row_max), the attention chain MatMul-Mul-Softmax-Transpose-MatMul as one sdpa launch (2 blocks), TopK k=300 (new eltwise.topk_rows: K ARGMAX rounds, ONNX tie order), GatherElements as device row moves (resident.copies_k).
+- Static placement of the real graph: 229 of 234 graph operators on the device kernels (97.9 % by operators); host compute left: 5 (see report), Concat/Slice/Split/Reshape/Transpose/Squeeze/Unsqueeze/Tile = layout steps on the host.
+- ISA-simulator check against the numpy interpreter with each operator fed the true inputs of a 640x640 frame: Mul/Add/MaxPool/Resize/Sub/ReduceMax/TopK(values+indices)/GatherElements exact, Div 3.6e-8 rel, attention (int8 K/V on the device) 3.8e-3 rel. End-to-end on random input diverges (sequential int8 error + TopK reselecting): the criterion is the card mAP run. NOT run on the card yet.

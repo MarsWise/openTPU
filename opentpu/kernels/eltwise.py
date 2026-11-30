@@ -158,6 +158,23 @@ def softmax_xy(x, px, py, y, M: int, N: int):
 
 
 @ol.jit
+def softmax(x, y, M: int, N: int):
+    """y [M, N] = softmax over each row of x (an attention's scores, a classifier's logits): the
+    row maximum subtracted, exp2 on the VPU, the sum's reciprocal."""
+    R = rows_a_tile(N, 2)
+    t = ol.empty([R, N])
+    for m0 in range(0, M, R):
+        n = min(R, M - m0)
+        v = t[0:n, :]
+        ol.load(x[m0:m0 + n, :], out=v)
+        mx = ol.max(v, axis=1)
+        v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
+        r = ol.recip(ol.sum(v, axis=1))
+        v.set(v * r[:, None])
+        ol.store(y[m0:m0 + n, :], v)
+
+
+@ol.jit
 def row_max(x, y, M: int, N: int):
     """y [M, 1] = the maximum of each row of x [M, N] (a max-pool's windows)."""
     R = rows_a_tile(N + 1, 2)
@@ -238,3 +255,20 @@ def scalar_fn(x, y, M: int, N: int, fn: str, c: float):
         else:
             v.set(ol.recip(v))
         ol.store(y[m0:m0 + n, :], v)
+
+
+@ol.jit
+def topk_rows(x, io, y, M: int, N: int, K: int):
+    """y [M * K, 2] = per row of x [M, N] its K largest (value, index) pairs, the largest first and
+    the lower index first among equal values (ONNX TopK, sorted): K rounds of ARGMAX (the first
+    maximum of the row) and a mask of that one element (io [N] = 0 .. N - 1; the picked element
+    is set to -3e38 by value * (1 - hit) + hit * -3e38, hit = io == index). io: [1, N]. Needs Config.VCMP."""
+    t = ol.empty([1, N])
+    iov = ol.load(io)
+    for m in range(M):
+        ol.load(x[m:m + 1, :], out=t)
+        for k in range(K):
+            p = ol.current().argmax(t)                    # [2]: the value and its index
+            ol.store(y[m * K + k:m * K + k + 1, :], p)
+            hit = ol.equal(iov, p[1:2][:, None])          # 1 at the picked column
+            t.set(t * (hit * -1.0 + 1.0) + hit * -3.0e38)
