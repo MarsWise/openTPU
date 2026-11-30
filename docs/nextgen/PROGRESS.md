@@ -1047,3 +1047,9 @@ separate confirmation before any PCIe-changing operation.
 - Model sweep (container): see `MODEL_CHECK_2026-11-29_RU.md`; history and open items: `TZ_RESTORE_2026-11-29_RU.md`.
 - Still open: MusicGen (not lowered), Woof frame loop / flow head / decoder, Whistle/Mirage (BLOCKED, no reference source), device ARGMAX for non-resident llm_card models, YOLO26n full graph on the card.
 - ISA SIMULATED: MusicGen-small decoder layer 0 == transformers `MusicgenDecoderLayer` (cos 0.99999, `opentpu/musicgen_graph.py`); rest of MusicGen PLANNED.
+
+## 2026-11-30: YOLO26n on the card, SD 512 px, probe
+- YOLO26n (old Launcher path, c2aaa43d): NaN logits on all 20 images, 303 s/image: NOT TRUSTED. ISA probe (102 convs, 0 bad) showed the maths and compilation fine, so the fault was the card path. `Launcher` now uses `torchdev.run_on_board` (f37d3656).
+- Card probe `r8_yolo26_probe.cmd all` on the new path: 102 device convolutions compared with the host numpy conv, 0 bad (cos >= 0.9996), ECC unchanged. PHYSICAL FPGA VERIFIED for convolutions only; the rest of the graph is on the host. End-to-end rerun of `r8_yolo26.cmd` is pending.
+- SD 1.5 LCM-LoRA 512 px TAESD: PASS on the card (5,840,030,048 cycles, 43.8 s run, ECC clean). Reference NOT RUN: diffusers import fails on requests metadata; r8_sd.sh fix-up loop corrected (it read only the last line of a two-line error).
+- Open: per-image time of the per-op path (probe shows ~0.3 s per conv incl. host compare), compiled-program cache, full resident YOLO26n, COCO mAP.

@@ -49,7 +49,7 @@ fi
   "${P%/python}/pip" install -q --no-deps "diffusers==0.41.0" || echo "   (diffusers install failed: no --ref check)"; }
 # a module diffusers needs and the environment lacks: installed on its own (--no-deps), at most 6 rounds
 for _ in 1 2 3 4 5 6; do
-  e=$("$P" -c "import diffusers" 2>&1 | tail -1)
+  e=$("$P" -c "import diffusers" 2>&1 | tail -3 | tr "\n" " ")
   case "$e" in
     *"No module named"*) m=$(echo "$e" | sed -n "s/.*No module named '\([A-Za-z0-9_]*\).*/\1/p"); pk=$m
       case "$m" in PIL) pk=Pillow;; yaml) pk=pyyaml;; esac
