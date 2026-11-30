@@ -48,14 +48,28 @@ def run_on_board(board, comp, img, out: str = "y"):
         else:
             raise NotImplementedError(f"placing {type(a).__name__} on the card")
     top = -(-top // 4096) * 4096
+    prof = board.__dict__.setdefault("_otpu_prof", {"write": 0.0, "load": 0.0, "run": 0.0, "read": 0.0,
+                                                      "n": 0, "write_b": 0, "read_b": 0})
+    t0 = time.perf_counter()
     board.write(0, img[:top].copy())
+    t1 = time.perf_counter()
     board.load(top + PROG_GAP, comp.programs[0])
+    t2 = time.perf_counter()
     st = board.run(timeout=60.0)
+    t3 = time.perf_counter()
     dram = img.copy()
     for a, addr in comp.layout.params.values():
         if isinstance(a, Output):
             n = 4 * int(np.prod(a.shape))
             dram[addr:addr + n] = board.read(addr, n)
+            prof["read_b"] += n
+    t4 = time.perf_counter()
+    prof["write"] += t1 - t0
+    prof["load"] += t2 - t1
+    prof["run"] += t3 - t2
+    prof["read"] += t4 - t3
+    prof["n"] += 1
+    prof["write_b"] += top
     return collect(comp, [dram], [None], st).outputs[out], st
 
 
@@ -88,6 +102,7 @@ class Runner:
         self.stats = collections.Counter()
         self.cycles = 0
         self.device_s = 0.0
+        self.compile_s = 0.0            # tracing / placing a call's image (host time, outside the card)
         self.mismatch = 0
         # resident weights: quantized and written once, top-down from the end of DRAM; each
         # call places only its activations and outputs below them (and its program above those)
@@ -220,7 +235,9 @@ class Runner:
                     for k, v in args.items()}
             # the call's data, then the program PROG_GAP above it, all below the weights
             limit = self._heap - PROG_GAP - 4 * self.cfg.IMEM_WORDS - 4096
+        t_c = time.perf_counter()
         comp, imgs = self._compile(kernel, limit, args)
+        self.compile_s += time.perf_counter() - t_c
         for addr, b in self._regions:           # the ISA simulator: the resident weights too
             for img in imgs:                    # (on the card they are already there; the
                 img[addr:addr + b.size] = b     # card's image is written only up to its top)

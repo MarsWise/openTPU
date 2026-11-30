@@ -327,6 +327,7 @@ def main() -> int:
     to_png(a.out, im)
     check(bool(np.isfinite(im).all()) and float(im.std()) > 0.05,
           f"a {a.size} px image, finite and not flat", f"{a.out}; {st}; wall {wall:.0f} s")
+    ref_note = "NOT RUN"
     if a.ref:
         P.host("diffusers fp32 reference (--ref)", "check", "not part of the run")
         try:
@@ -351,12 +352,14 @@ def main() -> int:
         to_png(Path(a.out).with_suffix(".ref.png"), ref)
         check(c > 0.9, "the image's cosine to diffusers' (fp32, the same initial latent) > 0.9",
               f"{c:.4f}, PSNR {psnr:.1f} dB")
+        ref_note = f"diffusers fp32, same initial latent: image cosine {c:.4f}, PSNR {psnr:.1f} dB"
     if ecc0 is not None:
         from opentpu.host import memcal
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     print(P.report(), flush=True)
-    ST.audit_print(P, "Stable Diffusion 1.5 LCM-LoRA + TAESD", ecc=(e1 if ecc0 is not None else None))
+    ST.audit_print(P, "Stable Diffusion 1.5 LCM-LoRA + TAESD", ecc=(e1 if ecc0 is not None else None),
+                   cycles=int(st.get("cycles", 0) or 0), reference=ref_note)
     bad = P.refused()
     check(not bad, "strict FPGA placement: nothing refused by the mode", f"mode {P.level or 'off'}")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)

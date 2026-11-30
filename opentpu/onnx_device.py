@@ -11,6 +11,8 @@ through this module: ISA SIMULATED (backend "isa") or PHYSICAL FPGA VERIFIED for
 """
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 from . import onnx_cnn as O
@@ -32,6 +34,7 @@ class Launcher:
             raise ValueError("onnx_device: one slice only")
         self.R = Runner("isa" if board is None else "board", cfg=cfg, board=board, resident=resident)
         self.programs = 0
+        self.total_s = 0.0              # wall time inside the kernel calls (compile + card + transfers)
 
     @property
     def cycles(self) -> int:
@@ -39,7 +42,11 @@ class Launcher:
 
     def __call__(self, kernel, **args) -> dict:
         self.programs += 1
-        return {"y": self.R.run(kernel, out="y", **args)}
+        t = time.perf_counter()
+        try:
+            return {"y": self.R.run(kernel, out="y", **args)}
+        finally:
+            self.total_s += time.perf_counter() - t
 
 
 def conv_macs(n: O.Node, g: O.Graph) -> int:

@@ -131,6 +131,7 @@ def main() -> int:
     ids = sorted(gt.getImgIds())[:a.limit]
     dets_ref, dets_dev, cosl, dps, hits, worst = [], [], [], [], [], 0.0
     dpw, p99 = (0.0, ''), []
+    frame_s = []
     t0 = time.time()
     for i, iid in enumerate(ids):
         info = gt.loadImgs(iid)[0]
@@ -139,7 +140,9 @@ def main() -> int:
         if a.backend == "onnx":
             ld, bd = lr, br
         else:
+            t_f = time.time()
             out = O.run(g, x, hooks=hooks)
+            frame_s.append(time.time() - t_f)
             ld, bd = out[g.outputs[0]], out[g.outputs[1]]
         dref, ddev = decode(lr[0], br[0]), decode(ld[0], bd[0])
         cosl.append(float((lr * ld).sum() / np.linalg.norm(lr) / np.linalg.norm(ld)))
@@ -195,6 +198,20 @@ def main() -> int:
     if board is not None:
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+    if frame_s and dr is not None:
+        n = len(frame_s)
+        R = dr.L.R
+        print(f"TIMING per frame (mean of {n}): graph run {sum(frame_s) / n:.2f} s = kernel calls {dr.L.total_s / n:.2f} s "
+              f"(card run + transfers {R.device_s / n:.2f} s, trace/placement {R.compile_s / n:.2f} s, "
+              f"other in the call {(dr.L.total_s - R.device_s - R.compile_s) / n:.2f} s) + host operators and "
+              f"marshalling {(sum(frame_s) - dr.L.total_s) / n:.2f} s; programs traced {R.stats['traced']}, "
+              f"cache hits {R.stats['cached']}, resident weights {R.weight_bytes} B, "
+              f"activations+programs {R.call_bytes / n / 1e6:.1f} MB/frame", flush=True)
+    prof = getattr(board, "_otpu_prof", None) if board is not None else None
+    if prof and prof["n"]:
+        print(f"TIMING inside the card calls ({prof['n']} launches, all frames): image write {prof['write']:.1f} s "
+              f"({prof['write_b'] / 1e6:.0f} MB), program load {prof['load']:.1f} s, run to halt {prof['run']:.1f} s, "
+              f"output read {prof['read']:.1f} s ({prof['read_b'] / 1e6:.0f} MB)", flush=True)
     print(PL.report(), flush=True)
     import subprocess
     try:
