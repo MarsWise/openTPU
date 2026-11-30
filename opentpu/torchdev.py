@@ -70,12 +70,14 @@ class Runner:
     its wait entries, tens to ~100 ms each -- weights are one part of that overhead.)"""
 
     def __init__(self, backend: str = "isa", cfg=None, dev: str = "/dev/xdma0",
-                 check_isa: bool = False, resident: bool = True, cache_programs: bool = True):
+                 check_isa: bool = False, resident: bool = True, cache_programs: bool = True,
+                 board=None):
         self.backend, self.check_isa = backend, check_isa
         self.board = None
         if backend == "board":
             from .host.board import Board, XdmaTransport, device_config
-            self.board = Board(XdmaTransport(dev), check=False)
+            # board: an already open card (a tool that applied its DDR preset and reads its ECC itself)
+            self.board = board if board is not None else Board(XdmaTransport(dev), check=False)
             cfg = cfg or device_config(self.board.info())
         elif backend != "isa":
             raise ValueError(f"backend {backend}: isa or board")

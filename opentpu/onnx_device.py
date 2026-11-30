@@ -19,27 +19,27 @@ from .runtime import Input, Output, Weight, compile_kernel
 
 
 class Launcher:
-    """One kernel on the ISA simulator (board None) or on the card (a host.board.Board)."""
+    """Kernels on the ISA simulator (board None) or on the card (a host.board.Board), through
+    torchdev.Runner: a convolution's weights are quantized and written to DRAM once (resident),
+    and a call alike in every shape reuses its traced program, so frame 2 on moves only the
+    activations and the program. (Frame 1 on the old path: 510 launches, each compiling the kernel
+    and writing the weights again; 28-34 s a frame against 0.25 s of device time.)"""
 
-    def __init__(self, cfg, board=None):
+    def __init__(self, cfg, board=None, resident: bool = True):
+        from .torchdev import Runner
         self.cfg, self.board = cfg, board
         if board is not None and cfg.S != 1:
             raise ValueError("onnx_device: one slice only")
-        self.programs = self.cycles = 0
+        self.R = Runner("isa" if board is None else "board", cfg=cfg, board=board, resident=resident)
+        self.programs = 0
+
+    @property
+    def cycles(self) -> int:
+        return self.R.cycles
 
     def __call__(self, kernel, **args) -> dict:
-        comp, imgs = compile_kernel(kernel, self.cfg, **args)
         self.programs += 1
-        if self.board is None:
-            from .runtime import run
-            return run(comp, imgs, "isa").outputs
-        # the card path every other model uses (torchdev.run_on_board): the image up to its last placed byte,
-        # the program above it, the outputs read back into the DRAM image and assembled by `collect`
-        from .torchdev import run_on_board
-        names = [n for n, (a, _) in comp.layout.params.items() if isinstance(a, Output)]
-        out, st = run_on_board(self.board, comp, imgs[0], out=names[0])
-        self.cycles += int(st.get("cycles", 0))
-        return {names[0]: out}
+        return {"y": self.R.run(kernel, out="y", **args)}
 
 
 def conv_macs(n: O.Node, g: O.Graph) -> int:
@@ -58,6 +58,7 @@ class DeviceRun:
         self.sig = {s.outputs[0] for s, _ in self.fused.values()}
         self.mul = {m.outputs[0]: c for c, (_, m) in self.fused.items()}
         self.device_macs = 0
+        self._wcache: dict = {}         # conv node -> its Weight (one object: resident once, program cached)
         self.host_ops: dict[str, int] = {}
         self.device_ops: dict[str, int] = {}
         self.total_macs = sum(conv_macs(n, g) for n in g.nodes if n.op == "Conv")
@@ -96,7 +97,7 @@ class DeviceRun:
         if grp == 1:
             OH, OW, *_ = C.geometry(H, W, ci, k, k, stride, pad, self.cfg.D)
             out = self.L(C.conv2d, x=Input(C.pad_input(xh, k, k, stride, pad, self.cfg.D)),
-                         w=Weight(C.pack_conv_weight(w, self.cfg.D), fmt="int8"), b=Input(bias),
+                         w=self._weight(n, w), b=Input(bias),
                          y=Output((OH * OW, co)), H=H, W=W, Cin=ci, Cout=co, KH=k, KW=k,
                          stride=stride, pad=pad, act=act)["y"]
             key = "Conv (MXU conv2d)"
@@ -109,6 +110,14 @@ class DeviceRun:
         self.device_ops[key] = self.device_ops.get(key, 0) + 1
         self.device_macs += conv_macs(n, self.g)
         return np.transpose(out.reshape(OH, OW, co), (2, 0, 1))[None].astype(np.float32)
+
+    def _weight(self, n, w):
+        """The same Weight object for a convolution on every frame: torchdev.Runner keys a resident
+        weight and a cached program by it, so a fresh Weight a frame would be written and traced again."""
+        key = n.outputs[0]
+        if key not in self._wcache:
+            self._wcache[key] = Weight(C.pack_conv_weight(w, self.cfg.D), fmt="int8")
+        return self._wcache[key]
 
     def _sigmoid(self, n, a):
         if n.outputs[0] in self.sig:                      # the SiLU ran in the conv's epilogue
