@@ -37,6 +37,7 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import fcntl
+import io
 import mmap
 import os
 import struct
@@ -78,7 +79,12 @@ DMA_PLACE = 2048
 # under both. So while a run is in flight Board.write moves at most RUN_H2C bytes per call and
 # channel (XdmaTransport.run_h2c); larger writes belong before or after the run.
 RUN_H2C = 4096
-PIPE = 2 * DMA_CHUNK            # Board.write / read: logical bytes per pipelined piece
+PIPE = 2 * DMA_CHUNK            # Board.write / read: the largest logical piece of the pipeline
+PIPE_MIN = 1 << 20              # the smallest piece: a transfer pipelines from 2 pieces (2 MiB) up, in pieces of a
+                                # quarter of it between PIPE_MIN and PIPE (a power of two: the placement of every
+                                # piece's buffers stays the first one's); the copy of piece i + 1 hides under the
+                                # DMA of piece i (profile 2026-12-01: a 16 MiB write was 6.4 ms of DMA and 8 ms of
+                                # host copies, one after the other: 1.16 GB/s against the engine's 2.6-3.0)
 POLL_SPIN = 100e-6              # poll: seconds of back-to-back register reads before sleeping
 POLL_MAX_SLEEP = 1e-3           # poll: longest sleep between reads
 STATUS_INTERVAL = 0.25          # BoardBackend: the status file is rewritten at most this often
@@ -192,9 +198,9 @@ def _readinto(fd: int, mv: memoryview, off: int) -> int:
     if hasattr(os, "readinto"):                     # Python 3.14: the driver's plain .read
         os.lseek(fd, off, os.SEEK_SET)
         return os.readinto(fd, mv)
-    b = os.pread(fd, len(mv), off)                  # one extra copy
-    mv[:len(b)] = b
-    return len(b)
+    f = io.FileIO(fd, "r", closefd=False)           # FileIO.readinto: one read(2) into mv (the driver's plain
+    os.lseek(fd, off, os.SEEK_SET)                  # .read, as os.readinto): no bytes object, no extra copy
+    return f.readinto(mv) or 0
 
 
 class _DmaLock:
@@ -672,6 +678,9 @@ class Board:
         self._ded0 = None               # STATUS ECC_DED as the run started (None: not read)
         self._ded_said = False
         self._pool = None           # the DMA worker thread (large reads / writes on the card)
+        self._slots: dict = {}      # warm, placed host buffers of the pipelined writes / reads (_slot)
+        self._plock = threading.RLock()
+        self._ar2 = None
         try:
             ident = self.t.reg_read(R_ID) if check or self.lock is not None else ID_OTPU
             if check and ident != ID_OTPU:
@@ -945,35 +954,61 @@ class Board:
     def _chunks(self, a0: int, data: np.ndarray, s: int = 0) -> None:
         """Whole chunks from a0 (chunk aligned) to slice s's two channels."""
         j = 2 * s                                       # its first channel
+        lim = getattr(self.t, "run_h2c", 0) if self.in_run else 0
+        if not lim and getattr(self.t, "threaded", False) and len(data) >= 2 * PIPE_MIN:
+            return self._chunks_pipe(a0, data, j)
         if self.chash:                                  # channel order (a copy)
             data = data.copy()
             hash_swap(a0, data.reshape(-1, 2, BEAT))
-        lim = getattr(self.t, "run_h2c", 0) if self.in_run else 0
         if lim:                                         # a run is in flight (RUN_H2C)
             for c, off, part in split(a0, data):
                 for i in range(0, len(part), lim):
                     self.t.mem_write(j + c, off + i, part[i:i + lim])
             return
-        if not (getattr(self.t, "threaded", False) and len(data) > PIPE):
-            for c, off, part in split(a0, data):
-                self.t.mem_write(j + c, off, part)
-            return
-        # pieces of PIPE bytes: the worker DMAs piece i while this thread splits piece i + 1
-        # into the other pair of buffers (placed for full DMA speed, see DMA_PLACE)
-        h = PIPE // 2
-        slots = [[placed(h, self._base(j + c) + a0 // 2) for c in (0, 1)] for _ in range(2)]
-        ex, prev = self._worker(), None
-        for i, pos in enumerate(range(0, len(data), PIPE)):
-            v = data[pos:pos + PIPE].reshape(-1, 2, BEAT)
-            parts = []
-            for c in (0, 1):
-                buf = slots[i % 2][c][:len(v) * BEAT]
-                np.copyto(buf.reshape(-1, BEAT), v[:, c, :])
-                parts.append((j + c, a0 // 2 + i * h, buf))
-            if prev is not None:
-                prev.result()
-            prev = ex.submit(lambda ps: [self.t.mem_write(*p) for p in ps], parts)
-        prev.result()
+        for c, off, part in split(a0, data):
+            self.t.mem_write(j + c, off, part)
+
+    @staticmethod
+    def _piece(n: int) -> int:
+        """The pipeline's piece (logical bytes) for a transfer of n: n / 4 down to a power of two, PIPE_MIN..PIPE."""
+        return min(PIPE, max(PIPE_MIN, 1 << ((n // 4).bit_length() - 1)))
+
+    def _slot(self, k: int, ch: int, off: int, h: int) -> np.ndarray:
+        """A warm host buffer of h bytes placed for channel ch at off (DMA_PLACE), kept between calls: a fresh
+        mmap costs a page fault per 4 KiB on its first touch (3 GB/s of the copy's 13-30)."""
+        card = self._base(ch) + off
+        key = (k, (card + DMA_PLACE) % 4096, h)
+        buf = self._slots.get(key)
+        if buf is None:
+            buf = self._slots[key] = placed(h, card)
+            buf[:] = 0
+        return buf
+
+    def _chunks_pipe(self, a0: int, data: np.ndarray, j: int) -> None:
+        """Chunks to the channels in pieces: this thread de-interleaves piece i + 1 (64-byte elements gathered
+        into the channels' warm buffers, CHASH's swap folded into the indices) while the worker DMAs piece i."""
+        piece = self._piece(len(data))
+        h = piece // 2
+        with self._plock:
+            slots = [[self._slot(2 * i + c, j + c, a0 // 2, h) for c in (0, 1)] for i in range(2)]
+            n0 = piece // (2 * BEAT)
+            ar = self._ar2
+            if ar is None or len(ar) < n0:
+                ar = self._ar2 = 2 * np.arange(max(n0, 1 << 16), dtype=np.int64)
+            ex, prev = self._worker(), None
+            for i, pos in enumerate(range(0, len(data), piece)):
+                v = data[pos:pos + piece].view("V64")
+                n = len(v) // 2
+                idx = ar[:n] + swapped(a0 + pos, n) if self.chash else ar[:n]
+                parts = []
+                for c in (0, 1):
+                    buf = slots[i % 2][c][:n * BEAT]
+                    np.take(v, idx ^ c if c else idx, out=buf.view("V64"), mode="clip")
+                    parts.append((j + c, a0 // 2 + pos // 2, buf))
+                if prev is not None:
+                    prev.result()
+                prev = ex.submit(lambda ps: [self.t.mem_write(*p) for p in ps], parts)
+            prev.result()
 
     def _worker(self) -> concurrent.futures.ThreadPoolExecutor:
         if self._pool is None:
@@ -1021,30 +1056,44 @@ class Board:
         a1 = -(-(addr + n) // (2 * BEAT)) * (2 * BEAT)
         half = (a1 - a0) // 2
         out = np.empty((half // BEAT, 2, BEAT), np.uint8)
-        if not (getattr(self.t, "threaded", False) and 2 * half > PIPE):
+        piped = getattr(self.t, "threaded", False) and 2 * half >= 2 * PIPE_MIN
+        if not piped:
             for c in (0, 1):                            # each channel's run, interleaved
                 out[:, c, :] = self.t.mem_read(j + c, a0 // 2, half).reshape(-1, BEAT)
         else:
-            # pieces of PIPE / 2 bytes per channel: the worker reads piece i + 1 into one pair of
-            # buffers while this thread interleaves piece i from the other pair
-            h = PIPE // 2
-            slots = [[placed(h, self._base(j + c) + a0 // 2) for c in (0, 1)] for _ in range(2)]
+            # pieces of `piece` logical bytes: the worker reads piece i + 1 into one pair of warm buffers while
+            # this thread interleaves piece i from the other (64-byte elements) and undoes CHASH's swap on it
+            piece = self._piece(2 * half)
+            h = piece // 2
+            ov = out.view("V64").reshape(-1, 2)
+            of = ov.reshape(-1)
+            with self._plock:
+                slots = [[self._slot(2 * i + c, j + c, a0 // 2, h) for c in (0, 1)] for i in range(2)]
 
-            def get(i: int):
-                k = min(h, half - i * h)
-                return [self.t.mem_read(j + c, a0 // 2 + i * h, k, slots[i % 2][c][:k])
-                        for c in (0, 1)]
+                def get(i: int):
+                    k = min(h, half - i * h)
+                    return [self.t.mem_read(j + c, a0 // 2 + i * h, k, slots[i % 2][c][:k])
+                            for c in (0, 1)]
 
-            npieces = -(-half // h)
-            ex = self._worker()
-            fut = ex.submit(get, 0)
-            for i in range(npieces):
-                nxt = ex.submit(get, i + 1) if i + 1 < npieces else None
-                rows = slice(i * h // BEAT, (i * h + h) // BEAT)
-                for c, part in enumerate(fut.result()):
-                    out[rows, c, :] = part.reshape(-1, BEAT)
-                fut = nxt
-        if self.chash:                                  # channel order -> logical
+                npieces = -(-half // h)
+                ex = self._worker()
+                fut = ex.submit(get, 0)
+                for i in range(npieces):
+                    nxt = ex.submit(get, i + 1) if i + 1 < npieces else None
+                    rows = slice(i * h // BEAT, (i * h + h) // BEAT)
+                    parts = fut.result()
+                    if self.chash:                      # CHASH: beat c of a chunk lives on channel c ^ parity
+                        m = len(parts[0]) // BEAT
+                        if self._ar2 is None or len(self._ar2) < m:
+                            self._ar2 = 2 * np.arange(max(m, 1 << 16), dtype=np.int64)
+                        idx = self._ar2[:m] + rows.start * 2 + swapped(a0 + i * piece, m)
+                        for c, part in enumerate(parts):
+                            of[idx ^ c if c else idx] = part.view("V64")
+                    else:
+                        for c, part in enumerate(parts):
+                            ov[rows, c] = part.view("V64")
+                    fut = nxt
+        if self.chash and not piped:                    # channel order -> logical
             hash_swap(a0, out)
         flat = out.reshape(-1)
         return flat if (a0, a1) == (addr, addr + n) else flat[addr - a0:addr - a0 + n].copy()

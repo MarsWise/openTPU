@@ -709,3 +709,78 @@ def test_run_clock_is_there_while_the_host_serves_a_run():
         else:                                       # (CYCLES / CORE_KHZ, times the ratio)
             assert all(c is not None and 0.009 < c[1] < 0.011 for c in seen)
 
+
+
+# ---- Board.write / Board.read pipelines (2026-12-01): the same bytes as the old whole-array path, CHASH or not
+class _PipeT:
+    """A transport with the card's channel layout in memory: threaded, placed buffers, call log."""
+    threaded = True
+    bases = (0, 1 << 31)
+    run_h2c = 0
+
+    def __init__(self, nb: int):
+        self.ch = [np.zeros(nb, np.uint8), np.zeros(nb, np.uint8)]
+        self.calls = []
+
+    def mem_write(self, ch, off, data):
+        self.calls.append(("w", ch, off, len(data)))
+        self.ch[ch][off:off + len(data)] = data
+
+    def mem_read(self, ch, off, n, out=None):
+        self.calls.append(("r", ch, off, n))
+        buf = out if out is not None else np.empty(n, np.uint8)
+        buf[:n] = self.ch[ch][off:off + n]
+        return buf
+
+
+def _pipe_board(chash: bool, nb: int = 16 << 20):
+    class B(Board):
+        def __init__(self, t, ch):
+            self.t, self._ch = t, ch
+            self._pool = None
+            self._slots = {}
+            self._plock = __import__("threading").RLock()
+            self._ar2 = None
+            self.in_run = False
+            self.lock = None
+
+        chash = property(lambda self: self._ch)
+
+        def _own(self):
+            pass
+    return B(_PipeT(nb), chash)
+
+
+@pytest.mark.parametrize("chash", [False, True])
+@pytest.mark.parametrize("n,addr", [(2 << 20, 0), (3 << 20, 1 << 20), ((5 << 20) + 4096, 4096 * 7), ((3 << 20) + 57, 100), (20 << 20, 1 << 18),
+                                    ((6 << 20) + 128, 128 * 33), ((1 << 20) + 256, 256)])
+def test_pipelined_write_read_equal_the_whole_array_path(chash, n, addr):
+    b = _pipe_board(chash)
+    data = np.random.default_rng(n ^ addr).integers(0, 256, n, dtype=np.uint8)
+    b.write(addr, data)
+    ref = _pipe_board(chash)
+    a0 = -(-addr // 256) * 256
+    a1 = (addr + n) // 256 * 256
+    # the reference: the channels' images from split() / hash_swap on the whole chunks inside, the edge beats by beat
+    mid = data[a0 - addr:a1 - addr].copy()
+    if len(mid):
+        from opentpu.host.board import hash_swap
+        if chash:
+            hash_swap(a0, mid.reshape(-1, 2, 64))
+        for c, off, part in split(a0, mid):
+            ref.t.mem_write(c, off, part)
+    ref._beats(addr, data[:a0 - addr] if a1 > a0 else data[:0], 0)
+    ref._beats(a1, data[a1 - addr:], 0)
+    for c in (0, 1):
+        assert np.array_equal(b.t.ch[c], ref.t.ch[c]), f"channel {c} differs"
+    assert np.array_equal(np.asarray(b.read(addr, n)), data)
+    assert any(c[0] == "w" for c in b.t.calls)
+
+
+def test_pipelined_write_overlaps_in_pieces_of_a_quarter():
+    b = _pipe_board(False)
+    data = np.zeros(16 << 20, np.uint8)
+    b.write(0, data)
+    writes = [c for c in b.t.calls if c[0] == "w"]
+    assert len(writes) == 8                       # 4 pieces x 2 channels (4 MiB pieces, 2 MiB a channel)
+    assert {c[3] for c in writes} == {2 << 20}
