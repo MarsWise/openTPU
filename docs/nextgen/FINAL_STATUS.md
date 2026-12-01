@@ -1,5 +1,7 @@
 # FINAL_STATUS: requirement by requirement (2026-11-30, HEAD at the time: b31d429c)
 
+> Обновлено 2026-12-01: актуальный сводный статус в `STATUS_2026-12-01_RU.md` (этот файл устарел по YOLO26n, ResNet/ViT, аудиту и микробенчмаркам).
+
 Sources: the 24-part project master prompt, the r8 FPGA-native master task of 2026-11-30, TZ_RESTORE_2026-11-29_RU.md,
 MODEL_CHECK_2026-11-29_RU.md, VERIFIED_RESULTS.csv and the card logs of 29-30.11. Status words: DONE, PARTIAL, FAILED,
 NOT RUN, BLOCKED, RTL REQUIRED (none is assigned yet: see RTL_GAP_ANALYSIS.md). "DONE" never means "physically verified"
