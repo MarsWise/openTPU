@@ -116,7 +116,7 @@ def main(argv=None) -> int:
         e_before = ecc()
         try:
             fails += not _device(a, cfg, W, PD, tok, vb, db, memcal, patches, gh, gw,
-                                 ref_rows, ref_ids, ref_text, e_before)
+                                 ref_rows, ref_ids, ref_text, e_before, PL)
         except RuntimeError as e:          # an uncorrectable ECC error stops that image, not the rest
             if "ECC_DED" not in str(e):
                 raise
@@ -131,7 +131,7 @@ def main(argv=None) -> int:
 
 
 def _device(a, cfg, W, PD, tok, vb, db, memcal, patches, gh, gw, ref_rows, ref_ids, ref_text,
-            e_before) -> bool:
+            e_before, PL) -> bool:
     """One image on the device against the reference: True when it passes."""
     if True:
         t0 = time.time()

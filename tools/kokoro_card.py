@@ -271,6 +271,9 @@ def main() -> int:
     write_wav(a.out, audio)
     secs = len(audio) / 24000
     print(f"graph B ran: {sb}", flush=True)
+    # the two graphs' programs are device compute: the audit counts them (it read 0 operators and failed before)
+    PL.device("graph A programs (kokoro_graph)", int(sa.get("programs", 0)))
+    PL.device("graph B programs (kokoro_graph)", int(sb.get("programs", 0)))
     check(bool(np.isfinite(audio).all()) and float(np.abs(audio).max()) > 1e-3,
           f"{secs:.2f} s of audio, finite and not silent", f"peak {float(np.abs(audio).max()):.3f}; "
           f"{a.out}; wall {wall:.1f} s with the host's writes, real-time factor "
@@ -300,7 +303,9 @@ def main() -> int:
         e1 = memcal.ecc(board.t)
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
-    ST.audit_print(PL, "Kokoro 82M", ecc=(e1 if ecc0 is not None else None))
+    ST.audit_print(PL, "Kokoro 82M", ecc=(e1 if ecc0 is not None else None),
+                   cycles=int(sa.get("cycles", 0)) + int(sb.get("cycles", 0)),
+                   reference="float reference (--ref): durations, F0, N, log-mel" if a.ref else "NOT RUN")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
