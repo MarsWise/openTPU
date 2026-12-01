@@ -390,3 +390,47 @@ def test_small_embedding_is_a_one_hot_product_on_the_device():
     assert got.shape == want.shape and rel(got.numpy(), want.numpy()) < 2e-3
     with pytest.raises(NotImplementedError):
         TD.DeviceEmbedding(torch.nn.Embedding(9000, 8), r, cov)
+
+
+@pytest.mark.parametrize("D, H, KVH, Lq, Lk, dv, HB", [(32, 2, 1, 5, 9, 16, 1), (32, 4, 2, 13, 40, 32, 4),
+                                                       (128, 4, 2, 11, 150, 64, 1), (128, 4, 2, 9, 300, 64, 4)])
+def test_sdpa_bias_isa_vs_float(D, H, KVH, Lq, Lk, dv, HB):
+    """An additive bias per head (T5's relative positions) or one mask for all heads (a sliding window), on the ISA."""
+    from opentpu.kernels import sdpa as A
+    cfg, args, _ = _sdpa_case(D, H, KVH, Lq, Lk, dv, seed=5)
+    rng = np.random.default_rng(7)
+    bias = rng.standard_normal((HB, Lq, Lk)).astype(np.float32)
+    if HB == 1:                                    # a window mask: key j visible to row i when |i - j| <= 3 (row sees >= 1 key)
+        i, j = np.arange(Lq)[:, None], np.arange(Lk)[None, :]
+        bias[0] = np.where(np.abs(np.minimum(i, Lk - 1) - j) <= 3, 0.0, -np.inf)
+    G = cfg.MCOLS
+    blk = min(128, A.up(Lk, D))
+    a = dict(args)
+    a.pop("Lq"), a.pop("Lk"), a.pop("dv"), a.pop("H"), a.pop("KVH"), a.pop("scale")
+    want = A.reference_bias(args["q"].array, args["k"].array, args["v"].array, bias, H, KVH, Lq, Lk, dv, dv ** -0.5)
+    got = run(*compile_kernel(A.sdpa_bias, cfg, q=args["q"], k=args["k"], v=args["v"],
+                              bias=Input(A.pack_bias(bias, G, blk)), o=args["o"], kv=args["kv"], H=H, KVH=KVH,
+                              Lq=Lq, Lk=Lk, dv=dv, scale=dv ** -0.5, HB=HB), "isa").outputs["o"]
+    assert rel(got, want) < 0.03, rel(got, want)
+
+
+def test_device_attention_arbitrary_mask():
+    """A sliding-window mask (rows are not key prefixes) runs on the device, equal to torch's masked attention."""
+    torch = pytest.importorskip("torch")
+    from opentpu import torchdev as TD
+    Lq = Lk = 12
+    i, j = np.arange(Lq)[:, None], np.arange(Lk)[None, :]
+    mask = (i - j >= 0) & (i - j < 4)
+    assert TD.key_prefixes(mask) is None
+    g = torch.Generator().manual_seed(1)
+    q, k, v = (torch.randn(1, Lq, 4, 32, generator=g), torch.randn(1, Lk, 2, 32, generator=g),
+               torch.randn(1, Lk, 2, 32, generator=g))
+    r, cov = TD.Runner("isa", cfg=Config(S=1, D=32, MCOLS=4, ACT_ROWS=16, ACT_BLOCKS=16,
+                                         DRAM_BYTES=1 << 24)), TD.Coverage()
+    att = TD.DeviceAttention(r, cov, 4, 2)
+    got = att(torch.from_numpy(mask)[None], 1, 32, q, k, v)[0].numpy()
+    kk, vv = k.repeat_interleave(2, 2), v.repeat_interleave(2, 2)
+    s = torch.einsum("lhd,mhd->hlm", q[0], kk[0]) * 32 ** -0.5
+    s = s.masked_fill(~torch.from_numpy(mask)[None], float("-inf")).softmax(-1)
+    want = torch.einsum("hlm,mhd->lhd", s, vv[0]).reshape(Lq, -1).numpy()
+    assert rel(got, want) < 0.03, rel(got, want)

@@ -18,7 +18,7 @@ from __future__ import annotations
 import opentpu.language as ol
 
 from ..compiler import Affine, k_scale_bytes
-from .attention import _attend_heads
+from .attention import Additive, Blocks, _attend_heads
 from .vit import VitKV, vit_append
 
 LOG2E = 1.4426950408889634
@@ -89,6 +89,103 @@ def reference(q, k, v, H: int, KVH: int, Lq: int, Lk: int, dv: int, scale: float
         kh = k[g * Lk:(g + 1) * Lk, :dv].astype(np.float64)
         vh = v[g * Lk:(g + 1) * Lk, :dv].astype(np.float64)
         s = qh @ kh.T * scale
+        p = np.exp(s - s.max(1, keepdims=True))
+        p /= p.sum(1, keepdims=True)
+        out[:, h * dv:(h + 1) * dv] = p @ vh
+    return out.astype(np.float32)
+
+
+def bias_tiles(H_b: int, Lq: int, Lk: int, G: int, blk: int):
+    """(NQ, NB, words): the bias tile array's shape: per bias head H_b, query group of G rows, key block of
+    blk tokens, a [G, blk + 1] tile (the block's entries and one pad word per row: Additive's layout)."""
+    nq, nb = -(-Lq // G), -(-Lk // blk)
+    return nq, nb, H_b * nq * nb * G * (blk + 1)
+
+
+def pack_bias(bias, G: int, blk: int, log2: bool = True):
+    """bias [H_b, Lq, Lk] (added to the natural-log scores q.k * scale; -inf masks a key) -> the flat float32 tile array
+    sdpa_bias reads (Additive tiles). A layout step: padding rows 0, padding keys -inf, one pad word a row; with log2 the
+    bias is scaled by log2(e) (the kernel's softmax is in base 2; a 0 / -inf mask is unchanged by it)."""
+    import numpy as np
+    b = np.asarray(bias, np.float32)
+    if b.ndim == 2:
+        b = b[None]
+    Hb, Lq, Lk = b.shape
+    nq, nb, words = bias_tiles(Hb, Lq, Lk, G, blk)
+    out = np.full((Hb, nq * G, nb * blk), -np.inf, np.float32)
+    out[:, :, :] = -np.inf
+    out[:, :Lq, :Lk] = b * np.float32(LOG2E) if log2 else b
+    out[:, Lq:, :Lk] = 0.0
+    t = out.reshape(Hb, nq, G, nb, blk).transpose(0, 1, 3, 2, 4)           # [Hb, nq, nb, G, blk]
+    t = np.concatenate([t, np.zeros(t.shape[:-1] + (1,), np.float32)], axis=-1)
+    return np.ascontiguousarray(t).reshape(-1)
+
+
+@ol.jit
+def sdpa_bias(q, k, v, bias, o, kv, H: int, KVH: int, Lq: int, Lk: int, dv: int, scale: float,
+              HB: int, block: int = 128):
+    """o = softmax(q k^T * scale + bias) v per head: bias is pack_bias' tile array for HB = 1 (one bias for every head:
+    a mask) or HB = H (a bias per head: T5's relative positions). Every query row must see a key (a row of all -inf
+    would divide 0 by 0)."""
+    D = ol.block_size()
+    dp, cap = up(dv, D), up(Lk, D)
+    R = ol.current().cfg.act_rows
+    base = Affine.of(kv.base)
+    heads, a = {}, 0
+    for g in range(KVH):
+        e = {}
+        for name, n in (("k", cap * dp), ("ks", cap * k_scale_bytes(dp, D)), ("vt", dp * cap),
+                        ("vs", 4 * cap)):
+            e[name] = base + a
+            a += n
+        a = up(a, 64)
+        heads[g] = e
+    cache = VitKV(heads, cap, dp, D, 1, 0, dv=dv)
+    for g in range(KVH):
+        for r0 in range(0, Lk, R):
+            n = min(R, Lk - r0)
+            kt = ol.load(k[g * Lk + r0:g * Lk + r0 + n, :])
+            vt = ol.load(v[g * Lk + r0:g * Lk + r0 + n, :])
+            vit_append(cache, g, r0, kt, vt)
+            del kt, vt
+    G = ol.mxu_columns()
+    rep = H // KVH
+    sc = scale * LOG2E
+    blk = min(block, cap)
+    nq, nb, _ = bias_tiles(HB, Lq, Lk, G, blk)
+    bb = Affine.of(bias.base)
+    tile_bytes = 4 * G * (blk + 1)
+    for gi, r0 in enumerate(range(0, Lq, G)):
+        n = min(G, Lq - r0)
+        qs = [lambda h=h: ol.load(q[h * Lq + r0:h * Lq + r0 + n, :]) for h in range(H)]
+        lens = []
+        for h in range(H):
+            hb = h if HB == H else 0
+            lens.append(Blocks([(bi * blk, min(blk, Lk - bi * blk),
+                                 Additive(bb + ((hb * nq + gi) * nb + bi) * tile_bytes, blk))
+                                for bi in range(nb)]))
+        out = ol.empty([n, H * dv])
+
+        def emit(i, acc, den, out=out):
+            out[:, i * dv:(i + 1) * dv].set(acc * ol.recip(den)[:, None])
+        _attend_heads(qs, cache, [h // rep for h in range(H)], lens, blk, sc, emit=emit)
+        ol.store(o[r0:r0 + n, :], out)
+
+
+def reference_bias(q, k, v, bias, H: int, KVH: int, Lq: int, Lk: int, dv: int, scale: float):
+    """numpy: sdpa_bias' result (bias [HB, Lq, Lk] natural-log units)."""
+    import numpy as np
+    out = np.zeros((Lq, H * dv), np.float64)
+    rep = H // KVH
+    b = np.asarray(bias, np.float64)
+    if b.ndim == 2:
+        b = b[None]
+    for h in range(H):
+        g = h // rep
+        qh = q[h * Lq:(h + 1) * Lq, :dv].astype(np.float64)
+        kh = k[g * Lk:(g + 1) * Lk, :dv].astype(np.float64)
+        vh = v[g * Lk:(g + 1) * Lk, :dv].astype(np.float64)
+        s = qh @ kh.T * scale + (b[h] if len(b) == H else b[0])
         p = np.exp(s - s.max(1, keepdims=True))
         p /= p.sum(1, keepdims=True)
         out[:, h * dv:(h + 1) * dv] = p @ vh

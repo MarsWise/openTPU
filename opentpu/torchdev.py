@@ -757,16 +757,19 @@ class DeviceAttention:
         for b in range(batch_size):
             mask = attention_mask[b].detach().cpu().numpy()
             segs = key_prefixes(mask)
-            if segs is None:
-                if not self.allow_host or self.host_fn is None:
-                    raise NotImplementedError("attention mask rows are not key prefixes")
-                return self.host_fn(attention_mask, batch_size, head_dim, query_states,
-                                    key_states, value_states)
             q = query_states[b].detach().float().cpu().numpy()      # [Lq, H, d]
             k = key_states[b].detach().float().cpu().numpy()        # [Lk, KVH, d]
             v = value_states[b].detach().float().cpu().numpy()
             Lq = q.shape[0]
             o = np.zeros((Lq, H * dv), np.float32)
+            if segs is None:                       # any other mask: the bias kernel (0 / -inf tiles)
+                if not mask.any(axis=1).all():
+                    raise NotImplementedError("a query row that sees no key")
+                bias = np.where(mask, 0.0, -np.inf).astype(np.float32)[None]
+                o = self._run_bias(q, k, v, bias, H, KVH, dv, dp, scale)
+                self.cov.add("device", "attention", 2 * H * int(mask.sum()) * dv)
+                outs.append(o)
+                continue
             for n, rows in segs:
                 if n == 0:
                     raise NotImplementedError("a query row that sees no key")
@@ -774,6 +777,39 @@ class DeviceAttention:
                 self.cov.add("device", "attention", 2 * H * len(rows) * n * dv)
             outs.append(o)
         return torch.from_numpy(np.stack(outs)).to(query_states.dtype)
+
+    def _run_bias(self, q, k, v, bias, H, KVH, dv, dp, scale):
+        """o [r, H * dv] = softmax(q k^T * scale + bias) v on the device (kernels/sdpa.sdpa_bias): bias [HB, r, n]
+        (HB 1 or H), 0 where a key counts and -inf where not; a program longer than IMEM runs in query-row chunks."""
+        from .kernels import sdpa as A
+        from .runtime import Input, Output
+        D = self.runner.cfg.D
+        r, n = q.shape[0], k.shape[0]
+        steps = self.__dict__.setdefault("_bsteps", {})
+        key = (H, KVH, n, dv, bias.shape[0])
+        step = steps.get(key, r)
+        if step < r:
+            return np.concatenate([self._run_bias(q[i:i + step], k, v, bias[:, i:i + step], H, KVH, dv, dp, scale)
+                                   for i in range(0, r, step)])
+        qq = np.zeros((H, r, dp), np.float32)
+        qq[:, :, :dv] = q.transpose(1, 0, 2)
+        kk = np.zeros((KVH, n, dp), np.float32)
+        vv = np.zeros((KVH, n, dp), np.float32)
+        kk[:, :, :dv] = k.transpose(1, 0, 2)
+        vv[:, :, :dv] = v.transpose(1, 0, 2)
+        blk = min(128, A.up(n, D))
+        try:
+            return self.runner.run(A.sdpa_bias, out="o", q=Input(qq.reshape(-1, dp)),
+                                   k=Input(kk.reshape(-1, dp)), v=Input(vv.reshape(-1, dp)),
+                                   bias=Input(A.pack_bias(bias, self.runner.cfg.MCOLS, blk)),
+                                   o=Output((r, H * dv)),
+                                   kv=Input(np.zeros(A.kv_words(KVH, n, dv, D), np.float32)),
+                                   H=H, KVH=KVH, Lq=r, Lk=n, dv=dv, scale=scale, HB=bias.shape[0])
+        except ProgramTooLong as e:
+            if r > 1:
+                steps[key] = max(1, min(r - 1, int(r * e.cap * 0.9) // e.n))
+                return self._run_bias(q, k, v, bias, H, KVH, dv, dp, scale)
+            raise
 
     def _run(self, q, k, v, H, KVH, dv, dp, scale):
         """o [r, H * dv] = sdpa(q [r, H, dv], k / v [n, KVH, dv]) on the device. A program longer
