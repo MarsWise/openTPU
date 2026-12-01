@@ -9,7 +9,7 @@
 set -u
 exec 9>/tmp/claude_run.lock
 [ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
-R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python; MD=$HOME/models/lfm3-omni-2b; TF=$HOME/tf524
+R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python; MD=$HOME/models/lfm3-omni-2b
 GRID=${*:-1 4 4}
 cd "$R" || exit 1
 git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \
@@ -39,10 +39,27 @@ PY
     echo "  $f sha256 ok"
   fi
 done
-if [ ! -d "$TF/transformers/models/lfm3_vl" ]; then
-  echo "== installing transformers 5.24.1 into $TF"
-  "${P%/python}/pip" install -q --no-deps --target "$TF" transformers==5.24.1 || { echo "transformers install failed"; exit 1; }
+# transformers >= 5.24 needs Python >= 3.11; the host's hfref environment is older, so a separate venv (~/py3x) is built once:
+# a system python3.11+ if there is one, else a uv-managed 3.12 (uv itself pip-installed into ~/uvbin). hfref stays untouched.
+PYV=$HOME/py3x
+if [ ! -x "$PYV/bin/python" ] || ! "$PYV/bin/python" -c "import transformers.models.lfm3_vl, torch, safetensors" 2>/dev/null; then
+  SP=""
+  for c in python3.13 python3.12 python3.11; do command -v "$c" >/dev/null 2>&1 && { SP=$(command -v "$c"); break; }; done
+  if [ -z "$SP" ]; then
+    echo "== no python >= 3.11 on the host: installing uv and a managed python 3.12"
+    "$P" -m pip install -q --target "$HOME/uvbin" uv || { echo "uv install failed"; exit 1; }
+    UV="$HOME/uvbin/bin/uv"
+    PYTHONPATH="$HOME/uvbin" "$P" -m uv python install 3.12 || { echo "uv python install failed"; exit 1; }
+    SP=$(PYTHONPATH="$HOME/uvbin" "$P" -m uv python find 3.12) || { echo "uv python find failed"; exit 1; }
+  fi
+  echo "== building $PYV from $SP ($("$SP" --version 2>&1))"
+  rm -rf "$PYV"; "$SP" -m venv "$PYV" || { echo "venv failed (python3-venv missing?)"; exit 1; }
+  "$PYV/bin/pip" install -q --upgrade pip
+  "$PYV/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu || { echo "torch install failed"; exit 1; }
+  "$PYV/bin/pip" install -q numpy safetensors "transformers==5.24.1" pillow || { echo "transformers install failed"; exit 1; }
+  "$PYV/bin/python" -c "import transformers.models.lfm3_vl, torch; print('  py3x ok: transformers', __import__('transformers').__version__, 'torch', torch.__version__)" || exit 1
 fi
+PC=$PYV/bin/python
 export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
 ODT=${ODT:-drv40_nom40}
 if [ "$ODT" != none ]; then
@@ -51,7 +68,7 @@ if [ "$ODT" != none ]; then
   trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
 fi
 echo; echo "######## $(date +%T) the card (transformers lfm3_vl fp32 on the host as the reference)"
-timeout 7200 "$P" tools/lfm3_omni_card.py "$MD" --backend board --tf-path "$TF" --part all --grid $GRID --wsplit --strict-fpga 2>&1 | tail -70
+timeout 7200 "$PC" tools/lfm3_omni_card.py "$MD" --backend board --part all --grid $GRID --wsplit --strict-fpga 2>&1 | tail -70
 rc=${PIPESTATUS[0]}
 echo "== $(date +%T) DONE rc $rc"
 exit $rc
