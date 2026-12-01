@@ -65,8 +65,8 @@ def main() -> int:
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--json")
     a = ap.parse_args()
-    lock = DeviceLock(Path(a.dev).name)
-    t = XdmaTransport(a.dev)
+    lock = None
+    t = XdmaTransport(a.dev)             # takes the device lock itself (a second DeviceLock here was the DeviceBusy)
     mode = Path("/sys/module/xdma/parameters/poll_mode").read_text().strip()
     rng = np.random.default_rng(1)
     out = {"poll_mode": int(mode), "latency": [], "bandwidth": []}
@@ -115,7 +115,7 @@ def main() -> int:
 
     if a.json:
         Path(a.json).write_text(json.dumps(out, indent=1))
-    lock.release()
+    t.close()
     return 0
 
 
