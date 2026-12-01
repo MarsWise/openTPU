@@ -65,6 +65,30 @@ def _run(R, kernel, **kw):
     return R.cycles - c0, time.perf_counter() - t0
 
 
+_CHUNK = {}
+
+
+def _run_rows(R, kernel, M, N, ins, kw):
+    """Row-chunked launch of an elementwise kernel (a program longer than IMEM, 4096 instructions, runs in chunks of
+    rows that fit; the chunk found is remembered per kernel/shape). The cycles and seconds add up over the chunks."""
+    from opentpu.runtime import Input, Output
+    from opentpu.torchdev import ProgramTooLong
+    key = (kernel.__name__, M, N, tuple(sorted(kw.items())))
+    while True:
+        step = _CHUNK.get(key, M)
+        c0, t0 = R.cycles, time.perf_counter()
+        try:
+            for m0 in range(0, M, step):
+                n = min(step, M - m0)
+                args = {k: Input(np.ascontiguousarray(v[m0:m0 + n])) for k, v in ins.items()}
+                R.run(kernel, y=Output((n, N)), M=n, N=N, out="y", **args, **kw)
+            return R.cycles - c0, time.perf_counter() - t0
+        except ProgramTooLong:
+            if step <= 16:
+                raise
+            _CHUNK[key] = max(16, step // 2)
+
+
 def mxu(R, cfg, mhz: float, quick: bool) -> list:
     from opentpu.kernels import linear as L
     from opentpu.runtime import Input, Output, Weight
@@ -111,12 +135,10 @@ def vpu_ddr(R, cfg, mhz: float, quick: bool) -> list:
                 ("add", E.binary, dict(op="add"), {"a": x, "b": y}, 2),
                 ("silu", E.unary, dict(fn="silu"), {"x": x}, 1),
                 ("softmax", E.softmax, {}, {"x": x}, 1)):
-            args = dict(y=Output((M, N)), M=M, N=N, out="y", **kw)
-            args.update({k: Input(v) for k, v in ins.items()})
-            _run(R, kernel, **args)
+            _run_rows(R, kernel, M, N, ins, kw)
             cs, ts = [], []
             for _ in range(3):
-                c, t = _run(R, kernel, **args)
+                c, t = _run_rows(R, kernel, M, N, ins, kw)
                 cs.append(c)
                 ts.append(t)
             c, t = int(np.median(cs)), float(np.median(ts))
