@@ -346,3 +346,47 @@ def test_device_neg_and_lfm_rms_norm_modules():
     assert rel(got.numpy(), want.detach().numpy()) < 1e-3
     assert np.array_equal(ng.numpy(), -x[:, :32].numpy())
     assert cov.delems["neg"] == 6 * 32 and not cov.elems
+
+
+def test_lfm_causal_conv1d_on_the_device():
+    """The device causal depthwise short convolution equals transformers' fp32 causal_conv1d_fn (K = 3 and 7, with a bias)."""
+    torch = pytest.importorskip("torch")
+    from opentpu import torchdev as TD
+    from opentpu.isasim import lean_config
+    r, cov = TD.Runner("isa", cfg=lean_config(DRAM_BYTES=1 << 26)), TD.Coverage()
+    fn = TD.lfm_causal_conv1d(r, cov)
+    torch.manual_seed(1)
+    for K in (3, 7):
+        x, w, b = torch.randn(2, 40, 11), torch.randn(40, K), torch.randn(40)
+        want = torch.nn.functional.conv1d(x, w.unsqueeze(1), b, padding=K - 1, groups=40)[:, :, :11]
+        got = fn(x, w, b)
+        assert rel(got.numpy(), want.numpy()) < 1e-3, K
+    assert cov.delems["mul"] and cov.delems["add"]
+
+
+def test_wide_row_binary_three_tiles_fit_tmem():
+    """A [rows, 2816] a * b (LFM3 depth decoder's MLP gate width): three 16-row tiles filled 97% of TMEM and next-fit placement failed."""
+    from opentpu import torchdev as TD
+    from opentpu.isasim import lean_config
+    from opentpu.kernels import eltwise as E
+    r = TD.Runner("isa", cfg=lean_config(DRAM_BYTES=1 << 26))
+    g = np.random.default_rng(1)
+    a, b = g.standard_normal((5, 2816)).astype(np.float32), g.standard_normal((5, 2816)).astype(np.float32)
+    assert rel(r.rows(E.binary, {"a": a, "b": b}, 2816, op="mul"), a * b) < 1e-5
+
+
+def test_small_embedding_is_a_one_hot_product_on_the_device():
+    """nn.Embedding(V <= 8192) with embeds=True: rows selected by an MXU one-hot product, close to the table (wsplit: ~16-bit weights)."""
+    torch = pytest.importorskip("torch")
+    from opentpu import torchdev as TD
+    from opentpu.isasim import lean_config
+    r, cov = TD.Runner("isa", cfg=lean_config(DRAM_BYTES=1 << 26)), TD.Coverage()
+    emb = torch.nn.Embedding(300, 64)
+    idx = torch.randint(0, 300, (2, 5))
+    want = emb(idx).detach()
+    assert TD.to_device(emb, r, cov, embeds=True, wsplit=True) == 1
+    with torch.no_grad():
+        got = emb(idx)
+    assert got.shape == want.shape and rel(got.numpy(), want.numpy()) < 2e-3
+    with pytest.raises(NotImplementedError):
+        TD.DeviceEmbedding(torch.nn.Embedding(9000, 8), r, cov)

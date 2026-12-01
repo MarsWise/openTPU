@@ -1,5 +1,5 @@
 #!/bin/bash
-# Claude: LFM3-Omni-2B (LiquidAI) on the card, vision side: the vision tower (164M) and the projector (25M) with the real checkpoint's
+# Claude: LFM3-Omni-2B (LiquidAI) on the card: vision tower + projector, audio downsampler + encoder + projector, depth decoder (12 codebooks)
 # weights through torchdev (every linear, the depthwise conv, the attention, the norms and the multiplies are card programs).
 # The checkpoint's own Python code is NOT run (no trust_remote_code): the tower is transformers' native lfm3_vl module, so a
 # transformers >= 5.24 is put in ~/tf524 (pip --target, the host's other environments are untouched).
@@ -14,7 +14,7 @@ GRID=${*:-1 4 4}
 cd "$R" || exit 1
 git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \
   || { echo "SYNC FAILED (host tree: $(git log --oneline -1))"; exit 1; }
-echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); LFM3-Omni-2B vision tower + projector, grid $GRID"
+echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); LFM3-Omni-2B vision + audio + depth decoder, grid $GRID"
 mkdir -p "$MD"
 curl -fsSL -m 120 -o "$MD/.tree.json" "https://huggingface.co/api/models/LiquidAI/LFM3-Omni-2B/tree/main" || { echo "no file list from Hugging Face"; exit 1; }
 for f in config.json model.safetensors; do
@@ -51,7 +51,7 @@ if [ "$ODT" != none ]; then
   trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
 fi
 echo; echo "######## $(date +%T) the card (transformers lfm3_vl fp32 on the host as the reference)"
-timeout 7200 "$P" tools/lfm3_omni_card.py "$MD" --backend board --tf-path "$TF" --grid $GRID --wsplit --strict-fpga 2>&1 | tail -70
+timeout 7200 "$P" tools/lfm3_omni_card.py "$MD" --backend board --tf-path "$TF" --part all --grid $GRID --wsplit --strict-fpga 2>&1 | tail -70
 rc=${PIPESTATUS[0]}
 echo "== $(date +%T) DONE rc $rc"
 exit $rc

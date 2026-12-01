@@ -319,7 +319,7 @@ def host_counter(cov: Coverage):
 
     moves = {"reshape", "view", "transpose", "permute", "expand", "to", "contiguous", "clone",
              "__getitem__", "__setitem__", "split", "chunk", "stack", "cat", "size", "dim",
-             "flatten", "unsqueeze", "squeeze", "repeat", "expand_as", "view_as", "type",
+             "flatten", "unflatten", "unsqueeze", "squeeze", "repeat", "expand_as", "view_as", "type",
              "float", "bfloat16", "half", "detach", "cpu", "zeros_like", "ones_like",
              "empty_like", "narrow", "select", "unbind", "masked_fill", "where", "copy_",
              "__get__", "numel", "shape", "item", "tolist", "__len__", "__eq__", "__ne__",
@@ -503,6 +503,89 @@ class DeviceDepthwiseConv2d:
             self.cov.add("device", "depthwise2d", OH * OW * self.C * self.K * self.K)
             outs.append(y.reshape(OH, OW, self.C).transpose(2, 0, 1))
         return torch.from_numpy(np.ascontiguousarray(np.stack(outs))).to(dt)
+
+
+def lfm_causal_conv1d(runner: Runner, cov: Coverage):
+    """transformers' lfm2 / lfm3 `causal_conv1d_fn(x [B, C, L], weight [C, K], bias, activation)` on the device: the depthwise causal short
+    convolution y[t] = sum_k w[:, k] * x[t - (K - 1 - k)] as K row-shifted multiplies (the shift is a layout move: a zero-padded copy of
+    the rows) and K - 1 adds, all kernels/eltwise.py binary programs over [L, C] rows (a [C] row operand broadcast on the device)."""
+    import torch
+    from .kernels import eltwise as E
+
+    def fn(hidden_states, weight, bias=None, activation=None, **kwargs):
+        if activation is not None:
+            raise NotImplementedError("causal_conv1d_fn with an activation is not on the device")
+        B, C, L = hidden_states.shape
+        w = weight.detach().float().cpu().numpy()
+        K = w.shape[-1]
+        outs = []
+        for b in range(B):
+            X = hidden_states[b].detach().float().cpu().numpy().T.copy()          # [L, C] rows
+            acc = None
+            for k in range(K):
+                sh = K - 1 - k
+                S = np.zeros_like(X)
+                if sh < L:
+                    S[sh:] = X[:L - sh]
+                P = runner.rows(E.binary, {"a": S}, C, {"b": np.ascontiguousarray(w[:, k])}, op="mul", brow=True)
+                cov.delems["mul"] += P.size
+                if acc is None:
+                    acc = P
+                else:
+                    acc = runner.rows(E.binary, {"a": acc, "b": P}, C, op="add")
+                    cov.delems["add"] += acc.size
+            if bias is not None:
+                acc = runner.rows(E.binary, {"a": acc}, C, {"b": bias.detach().float().cpu().numpy().copy()}, op="add", brow=True)
+                cov.delems["add"] += acc.size
+            outs.append(acc.T)
+        return torch.from_numpy(np.ascontiguousarray(np.stack(outs))).to(hidden_states.dtype)
+    return fn
+
+
+def patch_lfm_causal_conv(runner: Runner, cov: Coverage):
+    """Point transformers' lfm2 / lfm3 modules' `causal_conv1d_fn` at lfm_causal_conv1d; returns a function that restores them."""
+    import importlib
+    fn, saved = lfm_causal_conv1d(runner, cov), []
+    for name in ("lfm2.modeling_lfm2", "lfm3.modeling_lfm3"):
+        try:
+            m = importlib.import_module("transformers.models." + name)
+        except ImportError:
+            continue
+        if hasattr(m, "causal_conv1d_fn"):
+            saved.append((m, m.causal_conv1d_fn))
+            m.causal_conv1d_fn = fn
+
+    def restore():
+        for m, f in saved:
+            m.causal_conv1d_fn = f
+    return restore
+
+
+class DeviceEmbedding:
+    """nn.Embedding (a small vocabulary) as one MXU product: the one-hot rows of the indices (the host builds the indices' one-hot,
+    an addressing step) times the table, kernels/linear.py with the table transposed as the weight. The selected row is the table's
+    (int8 weight, or hi + lo with wsplit) value, not a host copy of it."""
+
+    MAX_VOCAB = 8192
+
+    def __init__(self, emb, runner: Runner, cov: Coverage, name: str = "", wsplit: bool = False):
+        import torch
+        V, D = emb.weight.shape
+        if V > self.MAX_VOCAB:
+            raise NotImplementedError(f"{name}: embedding of {V} rows is not on the one-hot product (limit {self.MAX_VOCAB})")
+        lin = torch.nn.Linear(V, D, bias=False)
+        with torch.no_grad():
+            lin.weight.copy_(emb.weight.detach().float().t())
+        self.V, self.D = V, D
+        self.lin = DeviceLinear(lin, runner, cov, name, wsplit, op="embedding")
+
+    def __call__(self, idx):
+        import torch
+        ix = idx.detach().cpu().numpy().reshape(-1)
+        oh = np.zeros((ix.size, self.V), np.float32)
+        oh[np.arange(ix.size), ix] = 1.0
+        y = self.lin(torch.from_numpy(oh))
+        return y.reshape(*idx.shape, self.D)
 
 
 class _Gemm:
@@ -1056,7 +1139,7 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
 
 
 def to_device(model, runner: Runner, cov: Coverage, select=None, wsplit: bool = False,
-              convs: bool = True, rows: bool = False) -> int:
+              convs: bool = True, rows: bool = False, embeds: bool = False) -> int:
     """Every nn.Linear (and, with convs, every nn.Conv2d the kernel takes, nn.Conv1d and
     nn.ConvTranspose1d) of `model`
     (select(name, module) -> bool, default all) runs on the device; with rows, also its
@@ -1075,6 +1158,12 @@ def to_device(model, runner: Runner, cov: Coverage, select=None, wsplit: bool = 
             else:
                 m.forward = DeviceConv2d(m, runner, cov, name, wsplit)
             n += 1
+        elif embeds and isinstance(m, nn.Embedding) and m.num_embeddings <= DeviceEmbedding.MAX_VOCAB:
+            m.forward = DeviceEmbedding(m, runner, cov, name, wsplit)
+            n += 1
+        elif convs and isinstance(m, nn.Conv1d) and m.groups > 1:
+            continue          # a depthwise Conv1d is not on a kernel here (LFM's short conv goes through patch_lfm_causal_conv; a call that
+            #                   still reaches the host's conv1d is counted there by host_counter)
         elif convs and isinstance(m, (nn.Conv1d, nn.ConvTranspose1d)):
             kind = DeviceConv1d if isinstance(m, nn.Conv1d) else DeviceConvTranspose1d
             m.forward = kind(m, runner, cov, name, wsplit)

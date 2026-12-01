@@ -29,6 +29,9 @@ def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
     # TMEM allocation is aligned: with a few words live the largest free gap can be half of TMEM, and a tile with its spare words must
     # fit it (a [16, 4096] tile of 65536 + 32 words did not fit a 65536-word gap: the LFM3 projector's GELU).
     R = min(R, max(1, (ol.tmem_words() // 2 - 512) // N))
+    # Next-fit placement leaves a live few-word buffer between the tiles: all of them within 3/4 of TMEM (three [R, 2816] tiles of 126.7k
+    # words of 131072 -- the LFM3 depth decoder's binary multiply -- did not fit).
+    R = min(R, max(1, (3 * ol.tmem_words() // 4 - 2048) // (tiles * N)))
     if R < 1:
         raise ol.CompileError(f"eltwise: rows of {N} words do not fit TMEM ({ol.tmem_words()})")
     return R

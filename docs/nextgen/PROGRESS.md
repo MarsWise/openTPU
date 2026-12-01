@@ -1082,3 +1082,16 @@ separate confirmation before any PCIe-changing operation.
 - YOLO26n, 5 images: unchanged (mAP50-95 0.4377 vs onnxruntime 0.4435, 238/238 operators on the device, ECC 0/0).
 - Microbenchmarks (`r8_microbench.cmd --quick`, PHYSICAL FPGA VERIFIED): PCIe 16 MiB host->card 1.23 GB/s, card->host 1.01 GB/s (31 % / 25 % of the 4 GB/s Gen2 x8 peak); MXU linear int8 M8 K1024 N1024 620 MAC/cycle (61 % of 1024), M1 112 MAC/cycle (decode shape: weight-bound); VPU add 0.84, silu 0.73, softmax 1.53 cycles/element; DDR copy 1.78 GB/s of 17.07 (one small op: launch-bound, not a bandwidth ceiling).
 - ResNet-18 (torchvision IMAGENET1K_V1, sha256 f37072fd47e89c5e), 20 COCO images: 48/48 operators on the device, host compute 0, top-1 agrees with torch fp32 on 19/20, logits cosine min 0.9988, 0.22 s/image wall, ECC 0/0. No ImageNet labels: this is agreement with the fp32 model, not accuracy.
+
+## 2026-12-01 LFM3-Omni-2B on the device (ISA SIMULATED)
+
+- LiquidAI/LFM3-Omni-2B (2.17B) fetched; its own Python code is not run (`trust_remote_code` is off): vision tower and projector are transformers' native `lfm3_vl`
+  modules, the audio encoder `lfm2`, the depth decoder `lfm3`, loaded with the checkpoint's tensors (key renames: `patchifier`->`patch_embed`, `q/k_layernorm`->`q/k_norm`,
+  attention `gate_proj`->`g_proj`). `tools/lfm3_omni_card.py --part vision|audio|depth|all`.
+- New torchdev pieces: `DeviceDepthwiseConv2d` (VPU depthwise2d), `lfm_causal_conv1d` / `patch_lfm_causal_conv` (LFM short conv as shifted multiplies and adds on the VPU),
+  `DeviceEmbedding` (small vocabulary as a one-hot MXU product), `torch.neg` on the device, Lfm2/Lfm3/Lfm3Vl RMSNorm modules.
+- Kernel fixes found by these graphs: `eltwise.rows_a_tile` keeps a one-tile block within half of TMEM and all tiles within 3/4 (TMEM next-fit fragmentation: a [16, 4096] GELU and
+  three [R, 2816] tiles failed to compile).
+- Numerics: the device attention keeps K/V in int8 (1-2% relative error per attention layer); the audio encoder's 7 attention layers accumulate it, and a 350x outlier channel makes the
+  projector's LayerNorm amplify it (end-to-end projector cos 0.930; 0.9997 with the reference encoder output). A hi/lo K/V split would remove it at twice the K/V bytes: not built.
+- Evidence: ISA SIMULATED only; no card run yet.
