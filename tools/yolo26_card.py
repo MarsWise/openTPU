@@ -224,7 +224,7 @@ def main() -> int:
     except OSError:
         commit = "unknown"
     print("=== FPGA-ONLY AUDIT (operator counts; see opentpu/strict.py audit)\n" + ST.audit_text(ST.audit(
-        PL, "yolo26n (HF export, end-to-end head)", "16b4564a-lean (as built; CFG 81dc3958)", commit,
+        PL, "yolo26n (HF export, end-to-end head)", ST.CARD_BUILD or "NOT READ FROM A CARD (ISA run; reference build 16b4564a-lean, CFG 81dc3958)", commit,
         cycles=dr.L.cycles if dr is not None else 0,
         ecc=e1 if board is not None else None,
         reference=f"onnxruntime: max |dp| {max(dps):.4f}, logits cosine min {min(cosl):.5f}")), flush=True)

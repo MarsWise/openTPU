@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ["tools/*_card.py", "tools/yolox_graph.py", "tools/diffusion_run.py", "tools/smolvla_split.py",
            "tools/r*_card_check.py", "opentpu/host/chat.py", "opentpu/vllm/worker.py"]
 # a tool that is not a model run (a hardware check, the DDR/PCIe tests): no host-compute claim
-EXEMPT = {"tools/r5_card_check.py", "tools/r8_card_check.py", "tools/host_path_card.py"}
+EXEMPT = {"tools/r5_card_check.py", "tools/r8_card_check.py", "tools/host_path_card.py",
+          "tools/microbench_card.py"}
 
 
 def scan():

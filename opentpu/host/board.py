@@ -824,6 +824,11 @@ class Board:
         # did not take): their build and CFG_HASH name the capabilities
         caps2_errata(d)
         self._info = d
+        if d["build_id"] is not None and not getattr(self.t, "batched", False):
+            from opentpu import strict as _strict
+            h = (d["cfg"] or {}).get("hash")
+            _strict.CARD_BUILD = (f"{d['build_id']:08x} (read from the card" +
+                                  (f"; CFG {h:08x}" if isinstance(h, int) else "") + ")")
         return d
 
     @property

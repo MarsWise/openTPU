@@ -131,12 +131,15 @@ def audit(pl: "Placement", model: str, build: str = "", commit: str = "", transf
     return res
 
 
+CARD_BUILD: str | None = None               # set by Board.info(): "BUILD_ID 0x... CFG_HASH 0x... (read from the card)"
+
+
 def audit_text(a: dict) -> str:
     return "\n".join(f"{k}: {v}" for k, v in a.items())
 
 
 def audit_print(pl: "Placement", model: str, ecc=None, cycles: int = 0, reference: str = "NOT RUN",
-                build: str = "16b4564a-lean (as built; CFG 81dc3958)", transfers: str = "") -> dict:
+                build: str | None = None, transfers: str = "") -> dict:
     """Print the audit block with the host commit read from git (a tool's last lines before RESULT)."""
     import subprocess
     from pathlib import Path
@@ -147,6 +150,8 @@ def audit_print(pl: "Placement", model: str, ecc=None, cycles: int = 0, referenc
         commit = "unknown"
     if ecc is None:                         # a tool that checked the counters left them on the record
         ecc = getattr(pl, "ecc", None)
+    if build is None:                       # the card's own registers when this run read them
+        build = CARD_BUILD or "NOT READ FROM A CARD (ISA / simulator run; reference build 16b4564a-lean, CFG 81dc3958)"
     a = audit(pl, model, build, commit, transfers, cycles, ecc, reference)
     print("=== FPGA-ONLY AUDIT (operator counts; see opentpu/strict.py audit)\n" + audit_text(a), flush=True)
     return a
