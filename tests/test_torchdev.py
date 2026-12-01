@@ -285,3 +285,64 @@ def test_attention_too_long_for_imem_runs_in_row_and_head_chunks():
         assert o is not None and n > 1, runs
         assert np.array_equal(o.view(np.uint32), outs[0].view(np.uint32)), n
     assert runs[2] > runs[1]
+
+
+def test_depthwise_conv2d_module_on_the_device():
+    """A depthwise nn.Conv2d (groups = channels, the LFM3 vision tower's spatial_conv) goes to the VPU depthwise2d kernel,
+    the other (groups = 1) conv to the MXU one; both close to float32 and counted."""
+    import torch
+    from opentpu import torchdev as TD
+    from opentpu.isasim import Config
+    torch.manual_seed(0)
+    r = TD.Runner("isa", cfg=Config(S=1, D=32, MCOLS=4, ACT_ROWS=16, ACT_BLOCKS=16, DRAM_BYTES=1 << 26))
+    cov = TD.Coverage()
+    net = torch.nn.Sequential(torch.nn.Conv2d(24, 24, 3, padding=1, groups=24, bias=False),
+                              torch.nn.Conv2d(24, 16, 1))
+    x = torch.randn(1, 24, 5, 6)
+    with torch.no_grad():
+        want = net(x)
+    assert TD.to_device(net, r, cov) == 2
+    assert isinstance(net[0].forward, TD.DeviceDepthwiseConv2d) and isinstance(net[1].forward, TD.DeviceConv2d)
+    with torch.no_grad():
+        got = net(x)
+    assert float((got - want).norm() / want.norm()) < 0.02
+    assert "depthwise2d" in cov.report()
+
+
+def test_wide_row_unary_fits_the_aligned_tmem_gap():
+    """A [rows, 4096] activation (LFM3-Omni's projector GELU width) compiles: a 16-row tile of 65536 + spare words did not fit the largest
+    aligned free gap of a 131072-word TMEM."""
+    from opentpu import torchdev as TD
+    from opentpu.isasim import lean_config
+    from opentpu.kernels import eltwise as E
+    r = TD.Runner("isa", cfg=lean_config(DRAM_BYTES=1 << 26))
+    x = np.random.default_rng(0).standard_normal((3, 4096)).astype(np.float32)
+    y = r.rows(E.unary, {"x": x}, 4096, fn="silu")
+    want = x / (1 + np.exp(-x))
+    assert rel(y, want) < 1e-3
+
+
+def test_device_neg_and_lfm_rms_norm_modules():
+    """torch.neg (RoPE's rotate_half) runs as an affine on the device, and an LFM-style RMSNorm module goes to the rows kernel."""
+    torch = pytest.importorskip("torch")
+    from opentpu import torchdev as TD
+    from opentpu.isasim import lean_config
+    r, cov = TD.Runner("isa", cfg=lean_config(DRAM_BYTES=1 << 26)), TD.Coverage()
+
+    class Lfm3RMSNorm(torch.nn.Module):
+        def __init__(self, n, eps=1e-5):
+            super().__init__()
+            self.weight, self.variance_epsilon = torch.nn.Parameter(torch.rand(n) + 0.5), eps
+
+        def forward(self, x):
+            return self.weight * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon))
+    m = Lfm3RMSNorm(64)
+    x = torch.randn(6, 64)
+    want = m(x)
+    assert TD.to_device(m, r, cov, rows=True) == 1
+    with torch.no_grad(), TD.host_counter(cov), TD.device_ops(r, cov, min_elems=1):
+        got = m(x)
+        ng = -x[:, :32]
+    assert rel(got.numpy(), want.detach().numpy()) < 1e-3
+    assert np.array_equal(ng.numpy(), -x[:, :32].numpy())
+    assert cov.delems["neg"] == 6 * 32 and not cov.elems

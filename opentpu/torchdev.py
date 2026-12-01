@@ -471,6 +471,40 @@ class DeviceConv2d:
         return torch.from_numpy(np.ascontiguousarray(np.stack(outs))).to(dt)
 
 
+class DeviceDepthwiseConv2d:
+    """Replaces a depthwise nn.Conv2d's forward (groups = channels = out channels, square kernel and stride, zeros
+    padding, no dilation) with kernels/conv.depthwise2d on the VPU (fp32), image by image (NCHW in and out)."""
+
+    def __init__(self, conv, runner: Runner, cov: Coverage, name: str = ""):
+        pad = conv.padding
+        if conv.groups != conv.in_channels or conv.out_channels != conv.in_channels or conv.dilation != (1, 1) \
+                or conv.padding_mode != "zeros" or conv.kernel_size[0] != conv.kernel_size[1] \
+                or conv.stride[0] != conv.stride[1] or isinstance(pad, str) or pad[0] != pad[1]:
+            raise NotImplementedError(f"{name}: conv {conv} not on the depthwise kernel")
+        from .kernels import conv as C
+        w = conv.weight.detach().float().cpu().numpy()
+        self.C, self.K, self.s, self.p = conv.in_channels, conv.kernel_size[0], conv.stride[0], pad[0]
+        self.w = C.pack_dw_weight(w)
+        self.b = (conv.bias.detach().float().cpu().numpy() if conv.bias is not None
+                  else np.zeros(self.C, np.float32))
+        self.runner, self.cov, self.name = runner, cov, name
+
+    def __call__(self, x):
+        import torch
+        from .kernels import conv as C
+        from .runtime import Input, Output
+        dt, outs = x.dtype, []
+        for xb in x.detach().float().cpu().numpy():
+            _, H, W = xb.shape
+            OH, OW, *_ = C.dw_geometry(H, W, self.C, self.K, self.s, self.p)
+            y = self.runner.run(C.depthwise2d, x=Input(C.pad_input_dw(xb.transpose(1, 2, 0), self.p)),
+                                w=Input(self.w), b=Input(self.b), y=Output((OH * OW, self.C)), H=H, W=W,
+                                C=self.C, K=self.K, stride=self.s, pad=self.p, act="none")
+            self.cov.add("device", "depthwise2d", OH * OW * self.C * self.K * self.K)
+            outs.append(y.reshape(OH, OW, self.C).transpose(2, 0, 1))
+        return torch.from_numpy(np.ascontiguousarray(np.stack(outs))).to(dt)
+
+
 class _Gemm:
     """y = x W^T (x [M, K], W [N, K] float32) as kernels/linear.py on the device, no bias."""
 
@@ -906,7 +940,7 @@ def row_module(m, runner: Runner, cov: Coverage, name: str):
 
 # RMSNorms whose forward is x * rsqrt(mean(x^2) + eps) * weight (not Gemma's 1 + weight)
 RMS_NORMS = {"LlamaRMSNorm", "Qwen2RMSNorm", "Qwen3RMSNorm", "MistralRMSNorm", "Idefics3RMSNorm",
-             "SmolLM3RMSNorm"}
+             "SmolLM3RMSNorm", "Lfm2RMSNorm", "Lfm3RMSNorm", "Lfm3VlVisionRMSNorm"}
 ACT_MODULES = {"SiLU": "silu", "SiLUActivation": "silu", "Sigmoid": "sigmoid", "Tanh": "tanh",
                "ReLU": "relu", "GELUTanh": "gelu_tanh", "PytorchGELUTanh": "gelu_tanh",
                "GELU": "gelu", "GELUActivation": "gelu", "Mish": "mish"}
@@ -967,6 +1001,12 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                     y = runner.rows(E.scalar_fn, {"x": a.reshape(-1, N).contiguous().numpy()},
                                     N, fn=fn, c=c)
                     return done(name, a, y, fn)
+            if name in ("neg", "__neg__", "negative") and len(args) == 1 and not kwargs and fp(args[0]) \
+                    and args[0].numel() >= min_elems:                      # rotate_half's -x2: the affine x * -1
+                a = args[0]
+                N = a.shape[-1]
+                y = runner.rows(E.affine, {"x": a.reshape(-1, N).contiguous().numpy()}, N, a=-1.0, b=0.0)
+                return done(name, a, y, "neg")
             op = ops.get(name)
             if op is not None and len(args) == 2 and not kwargs:
                 a, b = args
@@ -1030,7 +1070,10 @@ def to_device(model, runner: Runner, cov: Coverage, select=None, wsplit: bool = 
             m.forward = DeviceLinear(m, runner, cov, name, wsplit)
             n += 1
         elif convs and isinstance(m, nn.Conv2d):
-            m.forward = DeviceConv2d(m, runner, cov, name, wsplit)
+            if m.groups > 1 and m.groups == m.in_channels == m.out_channels:
+                m.forward = DeviceDepthwiseConv2d(m, runner, cov, name)
+            else:
+                m.forward = DeviceConv2d(m, runner, cov, name, wsplit)
             n += 1
         elif convs and isinstance(m, (nn.Conv1d, nn.ConvTranspose1d)):
             kind = DeviceConv1d if isinstance(m, nn.Conv1d) else DeviceConvTranspose1d

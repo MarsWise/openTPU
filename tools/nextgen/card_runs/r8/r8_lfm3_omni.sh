@@ -1,0 +1,57 @@
+#!/bin/bash
+# Claude: LFM3-Omni-2B (LiquidAI) on the card, vision side: the vision tower (164M) and the projector (25M) with the real checkpoint's
+# weights through torchdev (every linear, the depthwise conv, the attention, the norms and the multiplies are card programs).
+# The checkpoint's own Python code is NOT run (no trust_remote_code): the tower is transformers' native lfm3_vl module, so a
+# transformers >= 5.24 is put in ~/tf524 (pip --target, the host's other environments are untouched).
+# Fetches config.json + model.safetensors (4.3 GB, LFM Open License v1.0) from Hugging Face once, at most 4 MB/s, resumable, sha256 checked.
+# The audio encoder, the depth decoder and the 1.73B backbone are separate stages and are not run here.
+#   r8_lfm3_omni.sh [grid T H W, default 1 4 4]
+set -u
+exec 9>/tmp/claude_run.lock
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+R=$HOME/openTPU_BitNET; P=$HOME/hfref/bin/python; MD=$HOME/models/lfm3-omni-2b; TF=$HOME/tf524
+GRID=${*:-1 4 4}
+cd "$R" || exit 1
+git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \
+  || { echo "SYNC FAILED (host tree: $(git log --oneline -1))"; exit 1; }
+echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); LFM3-Omni-2B vision tower + projector, grid $GRID"
+mkdir -p "$MD"
+curl -fsSL -m 120 -o "$MD/.tree.json" "https://huggingface.co/api/models/LiquidAI/LFM3-Omni-2B/tree/main" || { echo "no file list from Hugging Face"; exit 1; }
+for f in config.json model.safetensors; do
+  read -r oid size < <("$P" - "$MD/.tree.json" "$f" <<'PY'
+import json, sys
+for e in json.load(open(sys.argv[1])):
+    if e.get("path") == sys.argv[2]:
+        print((e.get("lfs") or {}).get("oid", "-"), e.get("size", 0)); break
+else:
+    print("missing 0")
+PY
+)
+  [ "$oid" = missing ] && { echo "  $f not in the repository"; exit 1; }
+  have=$(stat -c %s "$MD/$f" 2>/dev/null || echo 0)
+  if [ "$have" != "$size" ]; then
+    echo "== $(date +%T) fetching $f ($size bytes, have $have)"
+    curl -fL -C - --limit-rate 4M -o "$MD/$f" "https://huggingface.co/LiquidAI/LFM3-Omni-2B/resolve/main/$f" || { echo "fetch failed (run again: resumable)"; exit 1; }
+  fi
+  if [ "$oid" != "-" ]; then
+    got=$(sha256sum "$MD/$f" | cut -d' ' -f1)
+    [ "$got" = "$oid" ] || { echo "  $f: sha256 MISMATCH ($got, wanted $oid): delete it and run again"; exit 1; }
+    echo "  $f sha256 ok"
+  fi
+done
+if [ ! -d "$TF/transformers/models/lfm3_vl" ]; then
+  echo "== installing transformers 5.24.1 into $TF"
+  "${P%/python}/pip" install -q --no-deps --target "$TF" transformers==5.24.1 || { echo "transformers install failed"; exit 1; }
+fi
+export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
+ODT=${ODT:-drv40_nom40}
+if [ "$ODT" != none ]; then
+  echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
+  "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }
+  trap '"$P" tools/ddr_odt_apply.py --restore' EXIT
+fi
+echo; echo "######## $(date +%T) the card (transformers lfm3_vl fp32 on the host as the reference)"
+timeout 7200 "$P" tools/lfm3_omni_card.py "$MD" --backend board --tf-path "$TF" --grid $GRID --wsplit --strict-fpga 2>&1 | tail -70
+rc=${PIPESTATUS[0]}
+echo "== $(date +%T) DONE rc $rc"
+exit $rc

@@ -2,16 +2,17 @@
 
 Status words follow FINAL_STATUS.md. FPGA-native means the strict audit block reports HOST COMPUTE OPERATORS = 0 with ECC 0/0 on a card run;
 no model below is declared FPGA-native unless a card log with that audit block is recorded. YOLO26n: device placement changed in commit d0d648b5
-(229 of 234 graph operators on device kernels by static placement, ISA SIMULATED per-operator checks); its card run with the new placement is NOT RUN.
+(229 of 234 graph operators on device kernels by static placement, ISA SIMULATED per-operator checks); its card run with the new placement was done 2026-11-30 (238/238 operators, see below).
 
 | Model / family | Status | Evidence / reason |
 |---|---|---|
 | Qwen3/3.5, LFM2/2.5-230M, Granite, Dory, Ouro, BitNet 2B4T, Bonsai 2 (2B/4B/1-bit), LFM2.5-8B-A1B, Needle 26M / 3 | DONE (PHYS, ECC 0/0, historical) | VERIFIED_RESULTS.csv, BENCHMARKS.md; not rerun on the current HEAD; host picks/embeddings per placement reports |
-| Gemma 3/4, Llama, MiniCPM5, ReasonLite, FunctionGemma, Huihui NVFP4 | PARTIAL | tests/ISA; thresholds missed by huihui nvfp4 (0.9669 vs 0.97) and FunctionGemma (0.9664 vs 0.98); no card runs recorded here |
+| Gemma 3/4, Llama, MiniCPM5, ReasonLite, FunctionGemma, Huihui NVFP4 | PARTIAL | tests/ISA; thresholds missed by huihui nvfp4 (0.9669 vs 0.97) and FunctionGemma (0.9664 vs 0.98); no card runs recorded here; MiniCPM5 and Granite need a card run with the new audit block |
 | Maple MoE, Cactus CQ1-CQ4 | PARTIAL | ISA/test level (11 and 9+5 passed); card runs not recorded this session |
 | YOLOX-Nano | DONE (PHYS, strict, COCO-500 mAP 0.283, historical) | VERIFIED_RESULTS.csv |
-| YOLO26n | PARTIAL | convs 102/102 on the card, cos >= 0.9996 per conv; 5-image COCO: mAP50-95 0.4383 vs onnxruntime 0.4435 (PHYS, 34a341a6); 43 host compute operators remain; ~28 s/image; resident-weights path (b85afbfb) ISA-verified only; COCO-100/500/full NOT RUN |
-| ResNet, ViT | NOT RUN | no checkpoint selected in the records |
+| YOLO26n | DONE (PHYS, ECC 0/0) | 238/238 graph operators on device kernels, HOST COMPUTE OPERATORS 0, CPU FALLBACK 0; 5-image COCO: mAP50-95 0.4377 vs onnxruntime 0.4435 (card build ed482f26); 3.42 s/frame (includes 9.1 s program assembly in the first frame, per-frame timing of frames 2..N is being added); COCO-100/500/full NOT RUN |
+| ResNet-18 | DONE (PHYS, ECC 0/0) | FPGA-native on the card (build ed482f26), record in VERIFIED_RESULTS.csv |
+| ViT (google/vit-base-patch16-224) | PARTIAL | torchdev path ISA-verified on random weights; real checkpoint run NOT RUN |
 | MiniCPM-V 35B-A3B | PARTIAL | image-conditioned run 5.09 tok/s PHYS; HF reference comparison NOT RUN (REF=1) |
 | PaddleOCR-VL | PARTIAL | text == reference by history; throughput NOT MEASURED; 2 tests passed this session |
 | LFM3-Omni | PARTIAL | text decoder only (8.26 tok/s PHYS); audio encoder, vision, depth decoder, speech: PLANNED |
@@ -23,3 +24,4 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | Ivonar | PARTIAL | one Mamba step vs their RecurrentMixer FRAMEWORK VERIFIED (random weights); checkpoint not loaded |
 | SmolVLA 450M, Diffusion Policy 262.7M | PARTIAL | PHYS: DP 100 steps 3.8 s vs CPU 14.07 s; SmolVLA 10.14 s vs CPU 1.13 s (slower than CPU); closed-loop simulation NOT RUN |
 | Native vLLM platform | PARTIAL | plugin, BitNet 4 slots verified earlier; device sampling/RNG/logprobs and lifecycle gaps per R7_GAP_MATRIX |
+| LFM3-Omni-2B (LiquidAI, 2.17B) | IMPLEMENTING | weights downloaded 2026-12-01 (4.5 GB, LFM Open License v1.0, not in the repository); tools/lfm3_omni_card.py: vision tower + projector with the real weights through torchdev (native transformers lfm3_vl, no trust_remote_code); audio encoder, depth decoder, LiquidCodec, backbone and full omni graph NOT RUN |

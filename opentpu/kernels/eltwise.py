@@ -26,6 +26,9 @@ def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
     most: the VPU's row block)."""
     room = ol.tmem_words() - reserve_vectors * N - 2048
     R = min(ol.current().cfg.act_rows, room // (tiles * N))
+    # TMEM allocation is aligned: with a few words live the largest free gap can be half of TMEM, and a tile with its spare words must
+    # fit it (a [16, 4096] tile of 65536 + 32 words did not fit a 65536-word gap: the LFM3 projector's GELU).
+    R = min(R, max(1, (ol.tmem_words() // 2 - 512) // N))
     if R < 1:
         raise ol.CompileError(f"eltwise: rows of {N} words do not fit TMEM ({ol.tmem_words()})")
     return R

@@ -207,6 +207,11 @@ def main() -> int:
               f"marshalling {(sum(frame_s) - dr.L.total_s) / n:.2f} s; programs traced {R.stats['traced']}, "
               f"cache hits {R.stats['cached']}, resident weights {R.weight_bytes} B, "
               f"activations+programs {R.call_bytes / n / 1e6:.1f} MB/frame", flush=True)
+    if len(frame_s) > 1:
+        rest = frame_s[1:]
+        print(f"TIMING by frame: " + ", ".join(f"{s:.2f}" for s in frame_s) + f" s; first frame (traces + assembles every program) "
+              f"{frame_s[0]:.2f} s, frames 2..{len(frame_s)} mean {sum(rest) / len(rest):.2f} s (min {min(rest):.2f}, max {max(rest):.2f}) "
+              f"= {1 / (sum(rest) / len(rest)):.2f} frames/s steady state", flush=True)
     prof = getattr(board, "_otpu_prof", None) if board is not None else None
     if prof and prof["n"]:
         print(f"TIMING inside the card calls ({prof['n']} launches, all frames): image write {prof['write']:.1f} s "
