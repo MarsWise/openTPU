@@ -24,8 +24,8 @@ export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
 # the calibration: the core's calibration, zeros, loadcal under KIND, again until every lane's
 # window under the load is 4 taps or more (at most 5 tries; opentpu.host.loadcal calibrate_until)
 KIND=${KIND:-ternary:4}
-OTPU_LOAD_KIND="$KIND" "$R/.venv/bin/python" -m opentpu.host.loadcal --min-window 4 --tries 5
-case $? in 0) ;; 3) echo "   (a lane stays under 4 taps: its words may be wrong; ECC will say)" ;; *) echo "== calibration failed"; exit 1 ;; esac
+OTPU_LOAD_KIND="$KIND" "$R/.venv/bin/python" tools/ddr_cal_gate.py   # 2026-12-02: checked under a decode, again until ECC 0 / 0
+case $? in 0) ;; 4) echo "   (no calibration passed the check: ECC will say whether the run can be trusted)" ;; *) echo "== calibration failed"; exit 1 ;; esac
 timeout 5400 "$P" tools/paddleocr_card.py "$M" --backend board -n 48 "${args[@]}"
 rc=$?
 echo "== $(date +%T) DONE rc $rc"

@@ -49,6 +49,9 @@ SECTIONS=(
 "sd512|7200|bash $C/r8_sd.sh"
 "smolvla_diffusion_vllm|21600|bash $C/r8_card_tests.sh"
 )
+# a section's output with an ECC event: a run marked NOT TRUSTED / ECC_DED, or an "after:" / "ECC ... ->" count not 0 / 0
+eccbad() { grep -qE "NOT TRUSTED|ECC_DED True|uncorrectable ECC error|ECC nonzero|CHECK FAIL: ECC" "$1" && return 0
+  grep -E "(after|scrub): build 0x[0-9a-f]+ ECC \[" "$1" | grep -E "after:" | grep -qvE "ECC \[\(0, 0\), \(0, 0\)\]"; }
 if [ $LIST = 1 ]; then for e in "${SECTIONS[@]}"; do echo "${e%%|*}"; done; exit 0; fi
 for e in "${SECTIONS[@]}"; do
   n=${e%%|*}; rest=${e#*|}; to=${rest%%|*}; cmd=${rest#*|}
@@ -56,7 +59,25 @@ for e in "${SECTIONS[@]}"; do
   [ -f "$S/$n.ok" ] && { echo "== skip $n (done: $(cat "$S/$n.ok"))"; continue; }
   echo; echo "######## $(date +%T) BENCH $n"
   t0=$(date +%s)
+  # 2026-12-02: DDR3 calibration checked under a model's decode before every section that does not calibrate itself
+  # (tools/ddr_cal_gate.py: selfcal + loadcal ternary:4, a 64-token Qwen3.5-2B decode, again until ECC 0 / 0, at most 3
+  # times). The sections with the drv40_nom40 preset get the same check inside tools/ddr_odt_apply.py; coco / paddleocr in
+  # their scripts. Before this the sections ran on whatever taps the previous one left (bench_all 2026-12-01: llm_speed
+  # and mtp read ECC errors on channel 0), and one calibration in four read corrected words under every decode after it.
+  case " ${RECAL:-llm_speed batched_decode ttft mtp bonsai_mtp needle kokoro} " in *" $n "*)
+    echo "== $(date +%T) calibration before $n (checked)"
+    OTPU_LOAD_KIND="${RECAL_KIND:-ternary:4}" "$R/.venv/bin/python" tools/ddr_cal_gate.py 2>&1 | grep -E "CALGATE" ;;
+  esac
   timeout "$to" bash -o pipefail -c "$cmd 2>&1 | tee '$S/$n.out'" ; rc=$?
+  # a run whose ECC changed is not trusted: calibrate (checked) and run the section once more; the first output stays in .try1.out
+  if eccbad "$S/$n.out" && [ "${RETRY:-1}" = 1 ]; then
+    mv "$S/$n.out" "$S/$n.try1.out"
+    echo "== $(date +%T) $n read ECC events (first output: $n.try1.out): calibration (checked), then $n again"
+    OTPU_LOAD_KIND="${RECAL_KIND:-ternary:4}" "$R/.venv/bin/python" tools/ddr_cal_gate.py 2>&1 | grep -E "CALGATE"
+    timeout "$to" bash -o pipefail -c "$cmd 2>&1 | tee '$S/$n.out'" ; rc=$?
+    echo "== $n second run rc $rc"
+  fi
+  eccbad "$S/$n.out" && { echo "== $n: ECC events in its runs: NOT TRUSTED (the section stays to do)"; [ $rc = 0 ] && rc=3; }
   dt=$(( $(date +%s) - t0 ))
   miss=""; grep -qiE "not found|missing|no such file|not here|not downloaded|weights" "$S/$n.out" && [ $rc != 0 ] && miss=" (weights/files missing? run its own .cmd once)"
   printf "%s\t%s\t%s\t%s\n" "$n" "$rc" "$dt" "$(date +%F_%T)" >> "$S/sections.tsv"
@@ -66,8 +87,9 @@ done
 echo; echo "######## $(date +%T) SUMMARY"
 {
   for f in "$S"/*.out; do
+    case "$f" in *.try1.out) continue;; esac
     n=$(basename "$f" .out); echo "--- $n"
-    grep -E "tok/s|TTFT|ttft|Mcycles|Gcycles|DEVICE CYCLES|s/image|s/frame|frames/s|mAP|GB/s|MB/s|latency|RESULT|STRICT FPGA|HOST COMPUTE OPERATORS|ECC:|CHECK (PASS|FAIL)" "$f" | tail -18
+    grep -E "CALGATE (PASS|FAIL)|tok/s|TTFT|ttft|Mcycles|Gcycles|DEVICE CYCLES|s/image|s/frame|frames/s|mAP|GB/s|MB/s|latency|RESULT|STRICT FPGA|HOST COMPUTE OPERATORS|ECC:|CHECK (PASS|FAIL)" "$f" | tail -18
   done
   echo; echo "---- sections (name, rc, seconds, ended)"; cat "$S/sections.tsv" 2>/dev/null
 } | tee "$S/summary.txt"
