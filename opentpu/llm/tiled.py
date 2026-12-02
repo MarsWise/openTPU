@@ -56,7 +56,7 @@ from ..kernels.attention import (Additive, RowMasks, RowTiles, TileSeq, _attend_
                                  _scores)
 from ..kernels.lib import sigmoid, silu
 from ..kernels.mlp import _chunk
-from .qwen3 import (ATTN_BLOCK, ATTN_DEPTH, RunRows, RunWords, _amask, _inputs_rows, _layers,
+from .qwen3 import (ATTN_BLOCK, ATTN_DEPTH, RunRows, RunWords, _amask, _bias, _inputs_rows, _layers,
                     _lm_head_rows, _load_opt, _norm_heads, _padded, _rope_gate,
                     _rope_rows_padded)
 
@@ -199,8 +199,10 @@ def _attention_tile(res: Res, lw, c, s_, pos, T: int, spec, block: int, parts: i
         o_all, ost = None, None if whole else ol.stationary(T, nq * d)
     if oscr is not None:                       # (the scratch as [T, n_q d]: one load back)
         oscr = Tensor(oscr.base, (T, nq * d), (nq * d, 1))
-    looped = LOOP and loop and _loopable(pos, T, P, G, gs, kvc, heads, block, loop, whole
-                                         and not gated and oscr is not None)
+    # Qwen2's q / k / v biases (Spec.qkv_bias): added per head in part(); the loops do not have them
+    bq, bk, bv = (_load_opt(getattr(lw, n, None)) for n in ("bq", "bk", "bv"))
+    looped = LOOP and loop and bk is None and _loopable(pos, T, P, G, gs, kvc, heads, block, loop,
+                                                       whole and not gated and oscr is not None)
     if looped:                                 # (the outputs to the scratch, as below)
         _attention_loop(lw, xs, qn, kn, c, s_, pos, T, spec, heads, G, gs, P, dk, block,
                         depth, scale, oscr, loop >= 2)
@@ -212,8 +214,8 @@ def _attention_tile(res: Res, lw, c, s_, pos, T: int, spec, block: int, parts: i
         of heads g0 .. g1 of its group [T (g1 - g0), dk], row (r, g) = r (g1 - g0) + g."""
         hh = heads[j]
         if g0 == 0:
-            k = ol.dot(xs, lw.wk[j * d:(j + 1) * d, :])
-            v = ol.dot(xs, lw.wv[j * d:(j + 1) * d, :])
+            k = _bias(ol.dot(xs, lw.wk[j * d:(j + 1) * d, :]), bk, j * d, d)
+            v = _bias(ol.dot(xs, lw.wv[j * d:(j + 1) * d, :]), bv, j * d, d)
             kj = _rope_rows_padded(_norm_heads(k, kn, eps), c, s_)
             vj = _padded(v)
             if run:                            # V^T at a run-time position: a row at a time
@@ -223,7 +225,8 @@ def _attention_tile(res: Res, lw, c, s_, pos, T: int, spec, block: int, parts: i
                 ol.kv_append(kvc, hh, pos, kj, vj)
             del k, v, kj, vj
         w = g1 - g0
-        q = ol.dot(xs, lw.wq[(j * G + g0) * d:(j * G + g1) * d, :])    # [T, w d]
+        q = _bias(ol.dot(xs, lw.wq[(j * G + g0) * d:(j * G + g1) * d, :]), bq,
+                  (j * G + g0) * d, w * d)                          # [T, w d]
         Q = ol.empty([T * w, dk], dense=True)
         if dk > d:                                             # heads padded to whole blocks
             Q.set(0.0)

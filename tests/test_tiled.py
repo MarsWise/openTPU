@@ -152,16 +152,18 @@ def test_tile_on_rtl(tiny, have_verilator, mcols, wformat, act_rows, T):
 def _family(case, tmp_path_factory):
     """(W, spec, cfg, engine kwargs) of a tiny model of each family (test_prefill's, and
     test_llama's Llama-likes read back from their checkpoints)."""
-    if case in ("smollm3", "phi3"):
+    if case in ("smollm3", "phi3", "qwen2"):
         import test_llama as TLL
         from opentpu.llm import load_spec
         from opentpu.llm.qwen3 import load_weights
         torch.manual_seed(0)
-        m = {"smollm3": TLL._smollm3, "phi3": TLL._phi3}[case]().float().eval()
+        m = {"smollm3": TLL._smollm3, "phi3": TLL._phi3, "qwen2": TLL._qwen2}[case]().float().eval()
         with torch.no_grad():
             for n, p in m.named_parameters():
                 if "norm" in n:
                     p.copy_(1 + 0.1 * torch.randn_like(p))
+                elif n.endswith("bias"):        # Qwen2's q / k / v biases (zero in a fresh model)
+                    p.copy_((4.0 if "k_proj" in n else 0.5) * torch.randn_like(p))
         path = tmp_path_factory.mktemp(case)
         m.save_pretrained(path)
         return load_weights(path), load_spec(path), board_config(DRAM_BYTES=1 << 26), {}
@@ -212,6 +214,7 @@ def _dram_but_scratch(eng, P):
     ("smollm3", 4, 37, 30, 8, 16, None),    # no q / k norms, layers without RoPE (G = 4)
     ("phi3", 4, 37, 30, 8, 16, None),       # G = 3, RoPE on 96 of 128 dimensions, LongRoPE
     ("phi3", 8, 37, 30, 8, 16, None),       # 2 rows of 3 heads a tile
+    ("qwen2", 4, 37, 30, 8, 16, None),      # q / k / v biases (G = 3; no attention loops)
     ("lfm2", 4, 250, 20, 8, 16, None),      # convolution blocks by channel parts, 64-wide heads
     ("kh8", 4, 250, 20, 4, 16, None),       # Qwen3.5: gated attention in query parts of
     ("kh16", 4, 37, 30, 4, 16, None),       # 2 heads (QPART), DeltaNet rows; 16 DeltaNet heads

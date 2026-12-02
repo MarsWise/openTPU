@@ -1,4 +1,6 @@
-"""Llama-like decoders on openTPU: SmolLM3 (e.g. SmolLM3-3B) and Phi-3 / Phi-4-mini.
+"""Llama-like decoders on openTPU: SmolLM3 (e.g. SmolLM3-3B), Phi-3 / Phi-4-mini, Llama, Mistral
+(its sliding window bounds the KV capacity, as Phi-3's) and Qwen2 (Qwen2-Math, Qwen2.5-Coder,
+DeepSeek-R1-Distill-Qwen: biases on q, k and v, Spec.qkv_bias).
 
 They are Qwen3 (qwen3.py) without the RMSNorm on each q and k head, so they run on Qwen3's
 Spec, DRAM image, kernels and Engine; this module only reads their configs (spec_from_hf).
@@ -28,7 +30,7 @@ from . import formats as FM
 from . import rope_parameters
 from .qwen3 import Spec
 
-MODEL_TYPES = ("llama", "smollm3", "phi3")
+MODEL_TYPES = ("llama", "smollm3", "phi3", "qwen2", "mistral")
 
 
 def spec_from_hf(model_dir) -> Spec:
@@ -38,8 +40,13 @@ def spec_from_hf(model_dir) -> Spec:
     mt = c.get("model_type")
     if mt not in MODEL_TYPES:
         raise ValueError(f"{model_dir}: model type {mt!r} is not a Llama-like one {MODEL_TYPES}")
-    if c.get("attention_bias") or c.get("mlp_bias"):
-        raise ValueError(f"{model_dir}: attention / MLP biases are not supported")
+    if c.get("mlp_bias"):
+        raise ValueError(f"{model_dir}: MLP biases are not supported")
+    # Qwen2 (Qwen2-Math, Qwen2.5-Coder, DeepSeek-R1-Distill-Qwen): biases on q, k and v, always
+    # (its config has no flag); the others' attention_bias also puts one on o_proj: not supported
+    if c.get("attention_bias"):
+        raise ValueError(f"{model_dir}: attention biases (with o_proj's) are not supported")
+    bias = mt == "qwen2"
     H, nq = c["hidden_size"], c["num_attention_heads"]
     d = c.get("head_dim") or H // nq
     L = c["num_hidden_layers"]
@@ -63,7 +70,7 @@ def spec_from_hf(model_dir) -> Spec:
     # Phi-3's sliding window (Hugging Face masks the keys at or before q - window; this code
     # has none): the KV capacity stays within it, where no key is masked
     window = c.get("sliding_window")
-    if mt == "phi3" and window:
+    if mt in ("phi3", "mistral") and window:      # (Mistral 7B v0.1: 4096)
         extra["ctx"] = min(extra.get("ctx") or window, window)
     if mt == "smollm3":
         flags = c.get("no_rope_layers")
@@ -73,6 +80,10 @@ def spec_from_hf(model_dir) -> Spec:
         extra["nope"] = tuple(i for i, f in enumerate(flags) if not f)
         if c.get("use_sliding_window"):
             raise ValueError(f"{model_dir}: sliding-window attention is not supported")
+    if mt == "qwen2" and c.get("use_sliding_window"):
+        raise ValueError(f"{model_dir}: sliding-window attention is not supported")
+    if bias:
+        extra["qkv_bias"] = True
     eos = c.get("eos_token_id")
     g = Path(model_dir) / "generation_config.json"
     if g.exists():

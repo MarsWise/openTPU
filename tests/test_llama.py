@@ -49,14 +49,36 @@ def _phi3():
         tie_word_embeddings=True, bos_token_id=1, eos_token_id=2, pad_token_id=0))
 
 
-@pytest.fixture(scope="module", params=["smollm3", "phi3"])
+def _qwen2():
+    """Qwen2 (Qwen2-Math, Qwen2.5-Coder, DeepSeek-R1-Distill-Qwen): biases on q, k and v, query
+    groups of 3 (Qwen2-1.5B: 6); the biases large, as the real checkpoints' k biases are."""
+    return transformers.Qwen2ForCausalLM(transformers.Qwen2Config(
+        hidden_size=768, num_hidden_layers=2, num_attention_heads=6, num_key_value_heads=2,
+        intermediate_size=512, vocab_size=1000, rms_norm_eps=1e-6, rope_theta=1e6,
+        max_position_embeddings=4096, tie_word_embeddings=True, use_sliding_window=False,
+        bos_token_id=1, eos_token_id=2, pad_token_id=0))
+
+
+def _mistral():
+    """Mistral: Llama's layers; its sliding window bounds the KV capacity (Spec.ctx)."""
+    return transformers.MistralForCausalLM(transformers.MistralConfig(
+        hidden_size=256, num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=2,
+        head_dim=128, intermediate_size=512, vocab_size=1000, rms_norm_eps=1e-5, rope_theta=1e4,
+        max_position_embeddings=4096, sliding_window=4096, tie_word_embeddings=False,
+        bos_token_id=1, eos_token_id=2, pad_token_id=0))
+
+
+@pytest.fixture(scope="module", params=["smollm3", "phi3", "qwen2", "mistral"])
 def tiny(request, tmp_path_factory):
     torch.manual_seed(0)
-    m = {"smollm3": _smollm3, "phi3": _phi3}[request.param]().float().eval()
+    m = {"smollm3": _smollm3, "phi3": _phi3, "qwen2": _qwen2,
+         "mistral": _mistral}[request.param]().float().eval()
     with torch.no_grad():
         for n, p in m.named_parameters():
             if "norm" in n:
                 p.copy_(1 + 0.1 * torch.randn_like(p))
+            elif n.endswith("bias"):            # (zero in a fresh model)
+                p.copy_((4.0 if "k_proj" in n else 0.5) * torch.randn_like(p))
     path = tmp_path_factory.mktemp(request.param)
     m.save_pretrained(path)                     # the loaders read it back (Phi-3: fused)
     return request.param, m, load_spec(path), load_weights(path)
@@ -102,8 +124,12 @@ def test_embedding_rows_are_the_gathers(K):
 def test_specs(tiny):
     name, _, spec, W = tiny
     assert not spec.qk_norm and spec.embed == "int8"
+    assert spec.qkv_bias == (name == "qwen2")
     if name == "smollm3":
         assert spec.nope == (3, 7) and spec.rope_dim == 128 and not spec.rope_div
+    elif name in ("qwen2", "mistral"):
+        assert spec.nope == () and spec.rope_dim == 128 and not spec.rope_div
+        assert spec.ctx == (4096 if name == "mistral" else 0)
     else:
         assert spec.nope == () and spec.rope_dim == 96 and spec.ctx == 4096
         assert spec.rope_div[1] == 1.05 and abs(spec.rope_scale - (1 + 1 / 6) ** 0.5) < 1e-12

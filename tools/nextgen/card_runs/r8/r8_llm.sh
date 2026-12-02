@@ -46,7 +46,13 @@ case "$m" in
   bonsai2-2b) set -- bonsai2 "$W/Ternary-Bonsai-2-2B-PTQ1_0.gguf" --wformat ternary_gsc --cap 256 --cos 0.995 ;;
             # PTQ1_0's trits as TMM GSC rows (lean: T5 off); ISA: cos 0.99968+, ' Paris'
   granite)  set -- gguf "$W/granite-4.2-3b-Q4_K_M.gguf" --wformat mix --formats gateup=nvfp4,down=fp4 --cos 0.85 ;;
-  *) echo "model: lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory | bonsai2-2b"; exit 2 ;;
+  # 2026-12-02, the expert models (r8_fetch_experts.sh): Hugging Face checkpoints through load_spec
+  # (Llama: HamAI-Science; Qwen2 with its q / k / v biases: Qwen2-Math, R1-Distill, DeepScaleR, Qwen2.5-Coder)
+  hamai-science-1b|qwen2-math-1.5b|r1-distill-1.5b|deepscaler-1.5b|qwen25-coder-1.5b|qwen25-coder-3b)
+            set -- hf "$W" --cos ${COS:-0.99} ;;
+  *) if [ -f "$W/config.json" ]; then set -- hf "$W" --cos ${COS:-0.99}   # any other checkpoint of ~/llm_card
+     else echo "model: lfm3 | lfm3-fp4 | minicpm5 | granite | maple | ouro | dory | bonsai2-2b | hamai-science-1b |"\
+          "qwen2-math-1.5b | r1-distill-1.5b | deepscaler-1.5b | qwen25-coder-1.5b | qwen25-coder-3b | <dir in ~/llm_card>"; exit 2; fi ;;
 esac
 echo "== $(date +%H:%M:%S) $m: tools/llm_card.py $*"
 timeout 7200 "$P" tools/llm_card.py "$@"; rc=$?

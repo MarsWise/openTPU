@@ -92,6 +92,8 @@ class Spec:
     #                           act(gate) * up before W_down (ffn_sub_norm), the whole F row
     act: str = "silu"         # the MLP's gate activation: "silu" (SwiGLU) or "relu2" (BitNet)
     mix: str = ""             # the recommended mix (wformat "mix": formats.named, MIXES)
+    qkv_bias: bool = False    # biases on q, k and v (Qwen2, llama.py): fp32 vectors in the image,
+    #                           added to the projections (lw.bq / bk / bv)
 
     @property
     def rope_dim(self) -> int:
@@ -704,9 +706,10 @@ def reference_logits(spec: Spec, W: dict, tokens) -> np.ndarray:
     for i in range(spec.layers):
         p = f"model.layers.{i}."
         h = norm(x, W[p + "input_layernorm.weight"])
-        q = (h @ W[p + "self_attn.q_proj.weight"].T).reshape(T, spec.n_q, d)
-        k = (h @ W[p + "self_attn.k_proj.weight"].T).reshape(T, spec.n_kv, d)
-        v = (h @ W[p + "self_attn.v_proj.weight"].T).reshape(T, spec.n_kv, d)
+        bias = (lambda n: W[p + f"self_attn.{n}_proj.bias"]) if getattr(spec, "qkv_bias", False) else (lambda n: 0)
+        q = (h @ W[p + "self_attn.q_proj.weight"].T + bias("q")).reshape(T, spec.n_q, d)
+        k = (h @ W[p + "self_attn.k_proj.weight"].T + bias("k")).reshape(T, spec.n_kv, d)
+        v = (h @ W[p + "self_attn.v_proj.weight"].T + bias("v")).reshape(T, spec.n_kv, d)
         if spec.qk_norm:
             q = norm(q, W[p + "self_attn.q_norm.weight"])
             k = norm(k, W[p + "self_attn.k_norm.weight"])
@@ -883,9 +886,11 @@ def emulated_logits(spec: Spec, W: dict, tokens, D: int = 128, wformat: str = "i
         for i in range(spec.layers):
             p = f"model.layers.{i}."
             h = _fake_q(norm(x, W[p + "input_layernorm.weight"]), D)
-            q = (w(p + "self_attn.q_proj.weight") @ h).reshape(spec.n_q, d)
-            k = (w(p + "self_attn.k_proj.weight") @ h).reshape(spec.n_kv, d)
-            v = (w(p + "self_attn.v_proj.weight") @ h).reshape(spec.n_kv, d)
+            bias = ((lambda n: np.float32(1) * W[p + f"self_attn.{n}_proj.bias"])
+                    if getattr(spec, "qkv_bias", False) else (lambda n: 0))
+            q = (w(p + "self_attn.q_proj.weight") @ h + bias("q")).reshape(spec.n_q, d)
+            k = (w(p + "self_attn.k_proj.weight") @ h + bias("k")).reshape(spec.n_kv, d)
+            v = (w(p + "self_attn.v_proj.weight") @ h + bias("v")).reshape(spec.n_kv, d)
             if spec.qk_norm:
                 q, k = norm(q, qk[i][0]), norm(k, qk[i][1])
             if i not in spec.nope:
@@ -1043,6 +1048,9 @@ class Image(EmbedHost):
                 L.update(g_asub=lb.alloc(4 * spec.n_q * d), g_fsub=lb.alloc(4 * F_))
             if spec.qk_norm:
                 L.update(qn=lb.alloc(4 * d), kn=lb.alloc(4 * d))
+            if getattr(spec, "qkv_bias", False):    # this slice's heads' rows (as wq / wk / wv)
+                L.update(bq=lb.alloc(4 * self.nq_loc * d), bk=lb.alloc(4 * self.nkv_loc * d),
+                         bv=lb.alloc(4 * self.nkv_loc * d))
             if spec.nope:
                 L["rg"] = lb.alloc(8)
             for name, (n, k) in self.mats.items():
@@ -1183,6 +1191,15 @@ class Image(EmbedHost):
                 W[p + "self_attn.q_proj.weight"], W[p + "self_attn.k_proj.weight"],
                 W[p + "self_attn.v_proj.weight"], W[p + "self_attn.o_proj.weight"],
                 spec.n_q, spec.n_kv, d, S)
+            if getattr(spec, "qkv_bias", False):    # the rows' biases, ordered as the rows
+                bq, bk, bv, _ = head_parallel_attention_weights(
+                    W[p + "self_attn.q_proj.bias"][:, None], W[p + "self_attn.k_proj.bias"][:, None],
+                    W[p + "self_attn.v_proj.bias"][:, None], np.zeros((1, spec.n_q * d), np.float32),
+                    spec.n_q, spec.n_kv, d, S)
+                for s in range(S):
+                    put(s, Lo["bq"], f32(rows(bq, self.nq_loc * d)[s].ravel()))
+                    put(s, Lo["bk"], f32(rows(bk, self.nkv_loc * d)[s].ravel()))
+                    put(s, Lo["bv"], f32(rows(bv, self.nkv_loc * d)[s].ravel()))
             put_q(Lo["wq"], rows(wq, self.nq_loc * d), mf["wq"])
             put_q(Lo["wk"], rows(wk, self.nkv_loc * d), mf["wk"])
             put_q(Lo["wv"], rows(wv, self.nkv_loc * d), mf["wv"])
@@ -1281,6 +1298,10 @@ class Image(EmbedHost):
                 qn=Tensor(off + lofs["qn"], (d,), (1,)) if spec.qk_norm else None,
                 kn=Tensor(off + lofs["kn"], (d,), (1,)) if spec.qk_norm else None,
                 rg=Tensor(off + lofs["rg"], (2,), (1,)) if spec.nope else None)
+            qb = getattr(spec, "qkv_bias", False)
+            ns.bq = Tensor(off + lofs["bq"], (self.nq_loc * d,), (1,)) if qb else None
+            ns.bk = Tensor(off + lofs["bk"], (self.nkv_loc * d,), (1,)) if qb else None
+            ns.bv = Tensor(off + lofs["bv"], (self.nkv_loc * d,), (1,)) if qb else None
             for name, (n, k) in self.mats.items():
                 da, sa = lofs[name]
                 fm = mf[name]
@@ -1355,6 +1376,14 @@ def _norm_heads(x, g, eps):
     """RMSNorm on each row (one head) with gamma `g` (a loaded q_norm / k_norm), or x itself
     for a model without them (g None: the Llama-likes)."""
     return x if g is None else rmsnorm(x, g, eps)
+
+
+def _bias(t, b, lo: int = 0, n: int | None = None):
+    """t + b[lo:lo + n] on every row (b: a loaded bias row, or None: t as it is). Qwen2's q / k / v."""
+    if b is None:
+        return t
+    n = t.shape[-1] if n is None else n
+    return t + b[lo:lo + n][None, :]
 
 
 def _rope_gate(lw, c, s_):
@@ -1494,15 +1523,17 @@ def _attention(x, lw, c, s_, pos: int, spec: Spec, block: int, gated: bool = Fal
     kpos = pos.pos if isinstance(pos, RunPos) else pos
     xs = ol.quantize(_cq_in(x if lw.g_in is None else rmsnorm(x, ol.load(lw.g_in), eps), lw))
     qsc = _load_opt(getattr(lw, "qscale", None))
-    k = None if cross else ol.dot(xs, lw.wk)    # [1, nkv_loc*d]
-    v = None if cross else ol.dot(xs, lw.wv)
+    bq, bk, bv = (_load_opt(getattr(lw, n, None)) for n in ("bq", "bk", "bv"))
+    k = None if cross else _bias(ol.dot(xs, lw.wk), bk)    # [1, nkv_loc*d]
+    v = None if cross else _bias(ol.dot(xs, lw.wv), bv)
     sg = sigmoid(ol.dot(xs, lw.wgate)) if gated else None       # [1, nq_loc*d]
     qn, kn = _load_opt(lw.qn), _load_opt(lw.kn)
     c, s_ = _rope_gate(lw, c, s_)
     scale = ol.LOG2E / math.sqrt(d)
     heads = list(kv.owned_heads(spec.n_kv))
     nh = len(heads)
-    qps = [ol.dot(xs, lw.wq[j * G * d:(j + 1) * G * d, :]) for j in range(nh)]  # [1, G*d]
+    qps = [_bias(ol.dot(xs, lw.wq[j * G * d:(j + 1) * G * d, :]), bq, j * G * d, G * d)
+           for j in range(nh)]                  # [1, G*d]
     if not cross:
         kh = _rope_padded(_norm_heads(k.reshape(nh, d), kn, eps), c, s_)  # [nkv_loc, d or D]
         vh = _padded(v.reshape(nh, d))
@@ -2019,9 +2050,10 @@ def _attention_rows(x, lw, c, s_, rows, spec, block: int, gated: bool = False,
     d, G, eps = spec.head_dim, spec.n_q // spec.n_kv, spec.eps
     R = rows.R if isinstance(rows, RunRows) else len(rows)
     xs = ol.quantize(_cq_in(x if lw.g_in is None else rmsnorm(x, ol.load(lw.g_in), eps), lw))
-    k = ol.dot(xs, lw.wk)                       # [R, nkv_loc*d]
-    v = ol.dot(xs, lw.wv)
-    q = None if kv_only else ol.dot(xs, lw.wq)  # [R, nq_loc*d]
+    bq, bk, bv = (_load_opt(getattr(lw, n, None)) for n in ("bq", "bk", "bv"))
+    k = _bias(ol.dot(xs, lw.wk), bk)            # [R, nkv_loc*d]
+    v = _bias(ol.dot(xs, lw.wv), bv)
+    q = None if kv_only else _bias(ol.dot(xs, lw.wq), bq)  # [R, nq_loc*d]
     qn = None if kv_only else _load_opt(lw.qn)
     kn = _load_opt(lw.kn)
     c, s_ = _rope_gate(lw, c, s_)
