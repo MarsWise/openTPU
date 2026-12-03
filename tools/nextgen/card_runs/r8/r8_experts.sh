@@ -12,7 +12,8 @@ want=("$@"); [ ${#want[@]} = 0 ] && want=(hamai-science-1b qwen2-math-1.5b r1-di
 cd "$R" || exit 1
 declare -A RES
 for m in "${want[@]}"; do
-  if ! ls "$HOME/llm_card/$m"/*.safetensors >/dev/null 2>&1; then RES[$m]="MISSING (r8_fetch_experts.cmd fetch $m)"; continue; fi
+  # SHA256SUMS: written when r8_fetch_experts.sh has every file of the model (a half-fetched one is not run)
+  if [ ! -s "$HOME/llm_card/$m/SHA256SUMS" ]; then RES[$m]="MISSING or still fetching (r8_fetch_experts.cmd fetch $m)"; continue; fi
   echo; echo "######## $(date +%T) $m"
   bash $C/r8_llm.sh "$m" 2>&1 | tee "/tmp/r8_expert_$m.out"; rc=${PIPESTATUS[0]}
   RES[$m]="rc $rc; $(grep -E "^CHECK (PASS|FAIL)|STRICT FPGA-ONLY|ECC:" "/tmp/r8_expert_$m.out" | sed -E 's/\(rows .*//; s/; text .*//' | tr '\n' ' ' | cut -c1-400)"

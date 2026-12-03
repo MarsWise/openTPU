@@ -110,6 +110,8 @@ def hf_model(path):
     spec, W = load_spec(path), load_weights(path)
     mod = importlib.import_module(type(spec).__module__)
     tok = tokenizers.Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+    tok.no_padding()                 # (HamAI-Science's tokenizer.json pads every text to 512 ids)
+    tok.no_truncation()
     ids = tok.encode(PROMPT).ids
 
     def reference():
