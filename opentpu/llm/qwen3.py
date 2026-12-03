@@ -2543,6 +2543,8 @@ class Engine:
                  snapshots: int = 0, batch_area: bool = False, tile_runs: bool | None = None,
                  tile_rows: int | None = None, steering: bool = False):
         from . import prefill as PF
+        from . import smoothqk
+        W = smoothqk.wrap(spec, W)      # Qwen2: K's channels balanced against Q's (int8 K cache)
         if getattr(spec, "native_bonsai", False):
             # Initial native firmware path: one token per run. It preserves full Hadamard
             # blocks and uses the verified step decoder for prompt tokens as well.

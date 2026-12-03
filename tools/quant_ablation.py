@@ -5,8 +5,8 @@ prompt's logits at cosine 0.95-0.998 to fp32 (Qwen2.5-Coder-1.5B, the same archi
 This runs, for the same prompt:
   device   qwen3.emulated_logits: every quantization point the device has (its rounding aside);
            close to the card's numbers = the loss is quantization, not a kernel bug
-  simple   the same points in a plain model of them (int8 per row: weights, MM inputs, K and V
-           per token), then with each one turned off alone and each one alone,
+  simple   the same points in a plain model of them (int8 per row: weights, K and V per token;
+           the MM inputs as the device's QACT), then with each one turned off alone and each one alone,
 so the point that costs the accuracy shows. Also each layer's largest |k| and |k bias|.
   python tools/quant_ablation.py MODEL_DIR [--prompt TEXT]"""
 import argparse
@@ -44,7 +44,9 @@ def simple(spec, W, tokens, on: set, stats=None):
             cache[n] = q8(np.asarray(W[n], np.float32)).astype(np.float32)
         return cache[n]
 
-    act = (lambda v: q8(v)) if "act" in on else (lambda v: v)
+    from opentpu import quant as QU     # the device's MM-input quantizer (QACT: a row scale and
+    act = ((lambda v: np.asarray(QU.fake_act(np.asarray(v, np.float64), 128)).view(np.ndarray)  # offsets per D/4)
+            .astype(np.float32)) if "act" in on else (lambda v: v))
     x = W["model.embed_tokens.weight"][tokens].astype(np.float32)
 
     def norm(v, g):
@@ -124,8 +126,14 @@ def main(argv=None) -> int:
         same = int(np.argmax(lg[-1]) == np.argmax(ref[-1]))
         print(f"  {name:28s} cosine min {min(c):.5f}  rows {' '.join(f'{x:.4f}' for x in c)}  next token same: {same}",
               flush=True)
+    from opentpu.llm import smoothqk
+    S = smoothqk.Smoothed(spec, W)
     if a.device:
         show("device (emulated_logits)", Q3.emulated_logits(spec, W, ids))
+        show("device, q/k smoothed", Q3.emulated_logits(spec, S, ids))
+    show("simple: all int8, q/k smoothed", simple(spec, S, ids, set(POINTS)))
+    show("simple: k only, q/k smoothed", simple(spec, S, ids, {"k"}))
+    print("  " + S.report())
     st = []
     show("simple: all int8", simple(spec, W, ids, set(POINTS), st))
     for p in POINTS:
