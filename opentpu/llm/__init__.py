@@ -50,6 +50,9 @@ def load_spec(path):
         return spec_from_hf(path)
     elif t in ("lfm2", "lfm2_moe"):
         from .lfm2 import Spec
+    elif t == "qwen3_moe":              # (lfm2's Spec, attention layers only: llm/qwen3moe.py)
+        from .qwen3moe import spec_from_hf as qwen3moe_spec
+        return qwen3moe_spec(path)
     elif t in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
         from .qwen35 import Spec
     elif t == "minicpmv4_7":            # (qwen35's Spec with the vision side)

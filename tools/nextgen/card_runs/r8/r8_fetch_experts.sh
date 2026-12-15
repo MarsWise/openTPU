@@ -34,6 +34,11 @@ MODELS=(
 "qwen3-embedding-0.6b|Qwen/Qwen3-Embedding-0.6B|embeddings"
 "bge-m3|BAAI/bge-m3|embeddings (encoder)"
 "granite-embedding-278m|ibm-granite/granite-embedding-278m-multilingual|embeddings (encoder)"
+# 2026-12-15 (r8_new_models.sh runs these): the MoEs stream their experts from the host
+"qwen3-coder-30b|Qwen/Qwen3-Coder-30B-A3B-Instruct|code (MoE 30B, 3B active)"
+"qwen35-35b|Qwen/Qwen3.5-35B-A3B|general (MoE 35B, 3B active)"
+"gemma4-e2b|google/gemma-4-E2B-it|general (gated)"
+"gemma4-e4b|google/gemma-4-E4B-it|general (gated)"
 )
 
 api() { curl -fsSL "${AUTH[@]}" --limit-rate $RATE -m 120 "$@"; }
@@ -53,8 +58,11 @@ fp4, int8 = p * 0.53, p * 1.06
 fit = "int8 and fp4" if int8 < 3.6e9 else "fp4 only" if fp4 < 3.6e9 else "NO (fp4 %.1f GB > 3.6)" % (fp4 / 1e9)
 bias = t.get("attention_bias") or t.get("mlp_bias")
 mult = {k: t.get(k) for k in ("embedding_multiplier", "residual_multiplier", "logits_scaling") if t.get(k) not in (None, 1, 1.0)}
+moe = t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts")
 if not st:
     v = "NO SAFETENSORS" + (f" (only pickle files {pkl[:2]}: not fetched)" if pkl else "")
+elif moe and mt in ("qwen3_moe", "qwen3_5_moe", "qwen3_5_moe_text", "lfm2_moe", "gemma4_text"):
+    v = "ready (MoE: %d experts streamed from the host into DRAM slots)" % moe
 elif mt in ("qwen3",) or mt.startswith("qwen3_5"):
     v = "ready" if not fit.startswith("NO") else "too big"
 elif mt in ("llama", "smollm3", "phi3") and not bias:

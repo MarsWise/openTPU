@@ -58,6 +58,8 @@ import subprocess
 import sys
 import time
 
+from pathlib import Path
+
 import numpy as np
 
 
@@ -74,9 +76,14 @@ def image(model: str, wformat: str, mtp: bool = False):
 
 def weights(a):
     """The checkpoint's tensors as the pool's experts read them (an MTP pool's: with mtp.*)."""
+    import json
     from opentpu.llm.qwen3 import LazyWeights
-    return LazyWeights(a.model, mtp=True, mtp_from=a.mtp_from) if a.mtp else \
-        LazyWeights(a.model)
+    W = LazyWeights(a.model, mtp=True, mtp_from=a.mtp_from) if a.mtp else LazyWeights(a.model)
+    if json.loads((Path(a.model) / "config.json").read_text()).get("model_type") == "qwen3_moe":
+        from opentpu.llm import load_spec
+        from opentpu.llm.qwen3moe import Names      # (lfm2's Spec reads lfm2's names)
+        W = Names(W, load_spec(a.model))
+    return W
 
 
 def extend(a, n: int, slot: int, key: dict) -> None:

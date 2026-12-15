@@ -167,6 +167,12 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
 
     e0 = ecc(None) if ecc else None
     kw = dict(cap=cap, rows=1, cfg=cfg, wformat=wformat)
+    if experts == 0 and getattr(spec, "moe", None) is not None:
+        from opentpu.host.streamed import fit_experts, probe   # 0: the slots that fill the DRAM
+        experts = fit_experts(spec, cfg, cap, probe(spec, cfg, cap, wformat=wformat,
+                                                    head_format=head_format, lookup=True))
+        out(f"   {experts} expert slots a MoE layer (of {spec.moe.E}) fill the DRAM; the host "
+            f"packs and streams the others")
     if experts is not None:
         kw["experts"] = experts
     if head_format is not None:
@@ -238,7 +244,8 @@ def main() -> int:
     ap.add_argument("--cap", type=int, default=512)
     ap.add_argument("--new", type=int, default=32)
     ap.add_argument("--cos", type=float, default=0.995)
-    ap.add_argument("--experts", type=int, help="a MoE's expert slots a layer (default: all)")
+    ap.add_argument("--experts", type=int, help="a MoE's expert slots a layer (default: all; "
+                                                "0: as many as fill the DRAM)")
     ap.add_argument("--head-format", help="the LM head's format (default the image's)")
     from opentpu import strict as ST
     ST.add_args(ap)

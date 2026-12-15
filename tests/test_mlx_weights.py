@@ -68,8 +68,8 @@ def test_missing_affine_tensor_is_refused(tmp_path, omit):
 
 
 def test_unsupported_mlx_format_is_refused(tmp_path):
-    checkpoint(tmp_path, bits=2)
-    with pytest.raises(ValueError, match='1-bit'):
+    checkpoint(tmp_path, bits=4)
+    with pytest.raises(ValueError, match='1-bit or ternary'):
         load_weights(tmp_path)
 
 
@@ -143,3 +143,83 @@ def test_packed_tiny_qwen3_forward_matches_dense_weights(tmp_path):
     got = reference_logits(spec, load_weights(tmp_path), [1, 7, 3, 12])
     expected = reference_logits(spec, dense, [1, 7, 3, 12])
     np.testing.assert_array_equal(got, expected)
+
+
+def _t2(rng, n, k, scale=0.02):
+    """[n, k] trits, their MLX ternary 2-bit pack (codes trit + 1, 16 a word, low pair first,
+    bias -scale) and the dense values: independent of mlx_weights / bonsai2."""
+    trits = rng.integers(-1, 2, (n, k)).astype(np.int8)
+    codes = (trits + 1).astype(np.uint32).reshape(n, k // 16, 16)
+    words = np.zeros((n, k // 16), np.uint32)
+    for j in range(16):
+        words |= codes[:, :, j] << np.uint32(2 * j)
+    s = np.full((n, k // 128), np.float16(scale), np.float16)
+    dense = trits.astype(np.float32) * np.float32(np.float16(scale))
+    return words, s, -s, dense
+
+
+def test_t2_ternary_groups_decode_and_repack_losslessly():
+    from opentpu import quant as Q
+    from opentpu.llm.mlx_weights import unpack_t2
+    rng = np.random.default_rng(3)
+    w, s, b, dense = _t2(rng, 8, 256)
+    got = unpack_t2(w, s, b)
+    np.testing.assert_array_equal(got, dense)
+    Q.pack_ternary_gsc(got)                                  # exact ternary groups (or raises)
+    with pytest.raises(ValueError):                          # not symmetric: no ternary pack
+        unpack_t2(w, s, -s / 2)
+    bad = w.copy(); bad[0, 0] |= np.uint32(3)                # code 3: reserved
+    with pytest.raises(ValueError):
+        unpack_t2(bad, s, b)
+
+
+def test_ternary_bonsai_t2_tiny_qwen3_on_isa(tmp_path):
+    """First-generation Ternary Bonsai's form (Qwen3, MLX ternary 2-bit / 128, tied head, YaRN):
+    a tiny random model through the loader, the device graph on the ISA simulator with every
+    projection and the head as tgsc (TMM GSC without Hadamard signs: a lossless repack), against qwen3's fp32 reference of
+    the dense values."""
+    import dataclasses
+    from opentpu.isasim import lean_config
+    from opentpu.llm import qwen3 as Q3
+    cfg = dict(model_type='qwen3', hidden_size=256, num_hidden_layers=2,
+               num_attention_heads=4, num_key_value_heads=2, head_dim=128,
+               intermediate_size=512, vocab_size=128, rms_norm_eps=1e-6,
+               tie_word_embeddings=True, max_position_embeddings=32768,
+               rope_theta=1000000.0, rope_scaling=dict(rope_type='yarn', factor=4,
+               original_max_position_embeddings=8192),
+               quantization=dict(group_size=128, bits=2))
+    (tmp_path / 'config.json').write_text(json.dumps(cfg))
+    rng = np.random.default_rng(11)
+    dense, stored = {}, {}
+
+    def matrix(name, n, k, scale):
+        w, s, b, d = _t2(rng, n, k, scale)
+        stored[name + '.weight'], stored[name + '.scales'], stored[name + '.biases'] = w, s, b
+        dense[name + '.weight'] = d
+
+    matrix('model.embed_tokens', 128, 256, 0.05)
+    for i in range(2):
+        p = f'model.layers.{i}.'
+        for n, a, b in [('self_attn.q_proj', 512, 256), ('self_attn.k_proj', 256, 256),
+                        ('self_attn.v_proj', 256, 256), ('self_attn.o_proj', 256, 512),
+                        ('mlp.gate_proj', 512, 256), ('mlp.up_proj', 512, 256),
+                        ('mlp.down_proj', 256, 512)]:
+            matrix(p + n, a, b, 0.06)
+        for n, size in [(p + 'input_layernorm.weight', 256),
+                        (p + 'post_attention_layernorm.weight', 256),
+                        (p + 'self_attn.q_norm.weight', 128), (p + 'self_attn.k_norm.weight', 128)]:
+            dense[n] = stored[n] = (1 + 0.1 * rng.standard_normal(size)).astype(np.float32)
+    dense['model.norm.weight'] = stored['model.norm.weight'] = np.ones(256, np.float32)
+    save_file(stored, str(tmp_path / 'model.safetensors'))
+    spec = Spec.from_hf(tmp_path)
+    W = load_weights(tmp_path)
+    assert isinstance(W, MLXWeights)
+    ids = [3, 17, 42, 99, 5]
+    ref = Q3.reference_logits(spec, dense, ids)
+    np.testing.assert_allclose(Q3.reference_logits(spec, W, ids), ref, rtol=1e-6, atol=1e-6)
+    eng = Q3.Engine(spec, W, cfg=lean_config(DRAM_BYTES=1 << 28), cap=128, resident=True,
+                    rows=1, wformat='tgsc', head_format='tgsc')
+    dev = np.stack([np.asarray(eng.step(t)).reshape(-1) for t in ids])
+    cos = (dev * ref).sum(1) / np.linalg.norm(dev, axis=1) / np.linalg.norm(ref, axis=1)
+    assert cos.min() > 0.99, cos
+    assert [int(r.argmax()) for r in dev] == [int(r.argmax()) for r in ref]

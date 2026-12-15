@@ -261,6 +261,11 @@ def load_weights(model_dir, mtp: bool = False) -> Weights:
         if mtp:                         # (the MTP layer from PrismML's MTP GGUF)
             return BonsaiMTPWeights(RotatedWeights(model_dir), find_mtp_gguf(model_dir))
         return RotatedWeights(model_dir)
+    if cfg.exists() and json.loads(cfg.read_text()).get("model_type") == "qwen3_moe":
+        if mtp:
+            raise ValueError("Qwen3-MoE has no MTP layer")
+        from .qwen3moe import load_weights as qwen3moe_weights   # (lfm2's names: qwen3moe.py)
+        return qwen3moe_weights(model_dir)
     if cfg.exists() and isinstance(json.loads(cfg.read_text()).get("quantization"), dict):
         if mtp:
             raise ValueError("MLX 1-bit checkpoint has no MTP loader")

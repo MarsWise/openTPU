@@ -1,4 +1,8 @@
-"""MLX affine 1-bit checkpoints as dense, lazy fp32 tensors for image construction.
+"""MLX affine 1-bit and ternary 2-bit checkpoints as dense, lazy fp32 tensors for image construction.
+
+1 bit: PrismML Bonsai (prism-ml/Bonsai-1.7B-mlx-1bit). 2 bits: PrismML Ternary Bonsai (first
+generation, Qwen3: prism-ml/Ternary-Bonsai-1.7B-mlx-2bit), each group's bias -scale, so a weight is
+scale * {-1, 0, +1} (bonsai2.unpack_ternary, which refuses any other pack): TMM GSC's exact values.
 
 This is a host-side checkpoint decoder, not a native 1-bit FPGA weight format. The ordinary
 MXU image builder subsequently quantizes these tensors to the explicitly selected format.
@@ -36,6 +40,17 @@ def unpack_u1(weight, scales, biases, group_size=128):
     return out
 
 
+def unpack_t2(weight, scales, biases):
+    """MLX ternary 2-bit groups of 128 (codes 0, 1, 2 with bias -scale; 3 refused) as the dense
+    fp32 values scale * {-1, 0, +1}."""
+    from .bonsai2 import unpack_ternary
+    trits, s = unpack_ternary(weight, np.asarray(scales, np.float32),
+                              np.asarray(biases, np.float32))
+    out = trits.astype(np.float32).reshape(trits.shape[0], -1, 128)
+    out *= s[..., None]
+    return out.reshape(trits.shape)
+
+
 class MLXWeights(Mapping):
     """Read one tensor at a time; keep small tensors and only the last large one, like Weights."""
     CACHE = 16 << 20
@@ -45,8 +60,11 @@ class MLXWeights(Mapping):
         self.model_dir = Path(model_dir)
         c = json.loads((self.model_dir / "config.json").read_text())
         q = c.get("quantization") or {}
-        if c.get("model_type") != "qwen3" or q != {"group_size": 128, "bits": 1}:
-            raise ValueError("Supported MLX checkpoint: qwen3, affine 1-bit/group-128 only")
+        if c.get("model_type") != "qwen3" or q not in ({"group_size": 128, "bits": 1},
+                                                       {"group_size": 128, "bits": 2}):
+            raise ValueError("Supported MLX checkpoint: qwen3, affine 1-bit or ternary "
+                             "2-bit / group-128 only")
+        self.bits = q["bits"]
         self._st = [Safetensors(p) for p in sorted(self.model_dir.glob("*.safetensors"))]
         raw = {}
         for st in self._st:
@@ -85,7 +103,7 @@ class MLXWeights(Mapping):
         value = self._where[name].get(name)
         if name in self._packed:
             sn, ss, bn, bs = self._packed[name]
-            value = unpack_u1(value, ss.get(sn), bs.get(bn))
+            value = (unpack_u1 if self.bits == 1 else unpack_t2)(value, ss.get(sn), bs.get(bn))
         else:
             value = finite(np.asarray(value, np.float32), name)
         if value.nbytes <= self.CACHE:

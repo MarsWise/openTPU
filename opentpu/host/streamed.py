@@ -27,6 +27,8 @@ and packs each expert on its first use instead.
 """
 from __future__ import annotations
 
+import json
+
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -229,6 +231,11 @@ def engine(model, cfg, backend="isa", cap: int = 4096, pool=None, experts: int =
         spec = replace(spec, vision_staged=vision_staged)
     if W is None:
         W = LazyWeights(model, mtp=True, mtp_from=mtp_from) if mtp else LazyWeights(model)
+    if json.loads((Path(model) / "config.json").read_text()).get("model_type") == "qwen3_moe":
+        from opentpu.llm.qwen3moe import Names     # (lfm2's Spec: the checkpoint under its names)
+        if mtp:
+            raise ValueError(f"{model}: Qwen3-MoE has no MTP layer")
+        W = W if isinstance(W, Names) else Names(W, spec)
     ekw = {} if embed_host is None else {"embed_host": embed_host}   # (default: the image's)
     img = probe(spec, cfg, cap, rows=kw.get("rows", 1), wformat=wformat,
                 head_format=head_format, lookup=True, **ekw)
