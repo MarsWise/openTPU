@@ -39,6 +39,11 @@ MODELS=(
 "qwen35-35b|Qwen/Qwen3.5-35B-A3B|general (MoE 35B, 3B active)"
 "gemma4-e2b|google/gemma-4-E2B-it|general (gated)"
 "gemma4-e4b|google/gemma-4-E4B-it|general (gated)"
+# 2026-12-16, one-pass decision models (System 1 / Jev family): a backbone the card runs, the decision read from the
+# next-token logits over the option labels (Tacit) or the model's readout (decider: Qwen3.5-2B-Base)
+"tacit-1.7b|morriszjm/Tacit-1.7B|decisions (Qwen3-1.7B, label logits)"
+"decider-2b|Mapika/decider-2b|decisions (Qwen3.5-2B-Base, typed questions)"
+"d3-edge|vllm-sr/d3-edge|decisions (Qwen3.5-0.8B + readout head; needs the head)"
 )
 
 api() { curl -fsSL "${AUTH[@]}" --limit-rate $RATE -m 120 "$@"; }

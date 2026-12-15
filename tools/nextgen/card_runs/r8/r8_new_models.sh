@@ -6,6 +6,10 @@
 #   tbonsai17         PrismML Ternary Bonsai 1.7B (Qwen3, MLX ternary 2-bit, groups of 128): weights + head as TMM GSC
 #                     (tgsc, lossless); fetched here (0.48 GB, revision pinned, sha256 checked) at <= 2 MB/s
 #   qwen3-coder-30b   Qwen/Qwen3-Coder-30B-A3B-Instruct (qwen3_moe, 128 experts, top 8; llm/qwen3moe.py)
+#   tacit17, decider2b  one-pass decision models on backbones the card runs (Tacit-1.7B: Qwen3-1.7B; decider-2b:
+#                     Qwen3.5-2B-Base): the backbone's logits against fp32 (the decision is a softmax over the option
+#                     labels' logits of that row); ~/llm_card/tacit-1.7b, ~/llm_card/decider-2b from
+#                     r8_fetch_experts.cmd fetch tacit-1.7b decider-2b (3.4 / 3.8 GB, ~30 min each at 2 MB/s)
 #   qwen35-35b        Qwen/Qwen3.5-35B-A3B (Qwen3.5-MoE, the language model MiniCPM-V 4.7 ran on the card)
 #                     the MoEs: ~/llm_card/<name> from r8_fetch_experts.cmd fetch <name> (61 / 70 GB, hours at 2 MB/s); the
 #                     experts beyond the DRAM packed by the host as first asked for and streamed into slots (--experts 0:
@@ -60,13 +64,16 @@ for m in "$@"; do
     ouro26)    A=(ouro "$W" --cap 256 --new 16 --cos ${COS:-0.98} ${OX:-}) ;;   # OX="--wformat fp4" if int8 does not fit
     tbonsai17) fetch_tbonsai || { RES[$m]="FETCH FAILED"; continue; }
                A=(hf "$W" --wformat tgsc --head-format tgsc --cap 512 --new 32 --cos ${COS:-0.99}) ;;
+    tacit17|decider2b)
+               W=$D/$([ $m = tacit17 ] && echo tacit-1.7b || echo decider-2b)
+               A=(hf "$W" --cap 512 --new ${NEW:-8} --cos ${COS:-0.99}) ;;
     qwen3-coder-30b|qwen35-35b)
                A=(hf "$W" --experts ${EXPERTS:-0} --wformat ${WF:-nvfp4} --head-format int8 --cap 512 --new ${NEW:-16} \
                   --cos ${COS:-0.97}) ;;
-    *) RES[$m]="unknown name (ouro26 | tbonsai17 | qwen3-coder-30b | qwen35-35b)"; continue ;;
+    *) RES[$m]="unknown name (ouro26 | tbonsai17 | tacit17 | decider2b | qwen3-coder-30b | qwen35-35b)"; continue ;;
   esac
   if [ ! -f "$W/config.json" ]; then RES[$m]="MISSING: no $W/config.json"; continue; fi
-  if [[ $m == qwen3-coder-30b || $m == qwen35-35b ]] && [ ! -s "$W/SHA256SUMS" ]; then
+  if [[ $m == qwen3-coder-30b || $m == qwen35-35b || $m == tacit17 || $m == decider2b ]] && [ ! -s "$W/SHA256SUMS" ]; then
     RES[$m]="MISSING or still fetching (r8_fetch_experts.cmd fetch $m)"; continue; fi
   echo; echo "######## $(date +%H:%M:%S) $m: tools/llm_card.py ${A[*]}"
   card scrub
