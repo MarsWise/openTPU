@@ -94,3 +94,8 @@ SOURCE INSPECTION, config.json.
 ## 4. Поправка к сводкам 14–15.12
 
 LFM3-Omni-2B уже PHYSICAL FPGA VERIFIED и FPGA-NATIVE с 1.12 (коммит 3f72100: 286/286 операторов на устройстве). Сюда входят башня зрения, проектор, аудио-энкодер и проектор, depth-декодер. **Не запускались:** LiquidCodec, полная генерация речи и окно больше 32 токенов. Утверждение «аудио и зрение LFM3 не сделаны» в сводках 14–15.12 неверно.
+
+Ещё две поправки к `TZ_ANALYSIS_2026-12-14_RU.md` (документ проекта):
+
+- **Документы.** `FINAL_STATUS.md`, `MODEL_SUPPORT_MATRIX.md`, `RTL_GAP_ANALYSIS.md` и `BENCHMARKS.md` в репозитории есть, с 30.11–1.12. Они устарели, но не отсутствуют. Не написаны только OPTIMIZATION_REPORT, ARCHITECTURE_REPORT и RTL_NEXTGEN_SPEC.
+- **Ouro.** На карте в `r8_bench_all` идёт Ouro-1.4B-Thinking (4 прохода) с порогом cos 0,94. Ouro-2.6B на карте ещё не запускался: `r8_new_models.cmd ouro26`.
