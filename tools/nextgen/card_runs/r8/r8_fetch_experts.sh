@@ -44,6 +44,10 @@ MODELS=(
 "tacit-1.7b|morriszjm/Tacit-1.7B|decisions (Qwen3-1.7B, label logits)"
 "decider-2b|Mapika/decider-2b|decisions (Qwen3.5-2B-Base, typed questions)"
 "d3-edge|vllm-sr/d3-edge|decisions (Qwen3.5-0.8B + readout head; needs the head)"
+# 2026-12-17: the models the code took on that day (r8_new_models.sh runs them)
+"nanbeige43-3b|Nanbeige/Nanbeige4.3-3B|general (looped Llama, 22 layers x 2)"
+"minicpm5-15b|openbmb/MiniCPM5-15B-A2.5B|general (MoE 15B, 2.5B active)"
+"ling-mini-2|inclusionAI/Ling-mini-2.0|general (MoE 16B, 1.4B active)"
 )
 
 api() { curl -fsSL "${AUTH[@]}" --limit-rate $RATE -m 120 "$@"; }

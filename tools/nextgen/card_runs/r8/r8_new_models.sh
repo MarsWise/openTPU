@@ -67,13 +67,16 @@ for m in "$@"; do
     tacit17|decider2b)
                W=$D/$([ $m = tacit17 ] && echo tacit-1.7b || echo decider-2b)
                A=(hf "$W" --cap 512 --new ${NEW:-8} --cos ${COS:-0.99}) ;;
-    qwen3-coder-30b|qwen35-35b)
+    qwen3-coder-30b|qwen35-35b|minicpm5-15b|ling-mini-2)
                A=(hf "$W" --experts ${EXPERTS:-0} --wformat ${WF:-nvfp4} --head-format int8 --cap 512 --new ${NEW:-16} \
                   --cos ${COS:-0.97}) ;;
-    *) RES[$m]="unknown name (ouro26 | tbonsai17 | tacit17 | decider2b | qwen3-coder-30b | qwen35-35b)"; continue ;;
+    nanbeige43-3b)
+               A=(hf "$W" --cap 512 --new ${NEW:-16} --cos ${COS:-0.98} ${OX:-}) ;;
+    *) RES[$m]="unknown name (ouro26 | tbonsai17 | tacit17 | decider2b | qwen3-coder-30b | qwen35-35b | minicpm5-15b | ling-mini-2 | nanbeige43-3b)"; continue ;;
   esac
   if [ ! -f "$W/config.json" ]; then RES[$m]="MISSING: no $W/config.json"; continue; fi
-  if [[ $m == qwen3-coder-30b || $m == qwen35-35b || $m == tacit17 || $m == decider2b ]] && [ ! -s "$W/SHA256SUMS" ]; then
+  if [[ $m == qwen3-coder-30b || $m == qwen35-35b || $m == tacit17 || $m == decider2b || $m == minicpm5-15b \
+        || $m == ling-mini-2 || $m == nanbeige43-3b ]] && [ ! -s "$W/SHA256SUMS" ]; then
     RES[$m]="MISSING or still fetching (r8_fetch_experts.cmd fetch $m)"; continue; fi
   echo; echo "######## $(date +%H:%M:%S) $m: tools/llm_card.py ${A[*]}"
   card scrub
