@@ -15,13 +15,16 @@ TCL = ROOT / "boards/ypcb-00338/vivado/litedram_rtw.tcl"
 CORE = ROOT / "boards/ypcb-00338/litedram/otpu_litedram.v"
 
 
-def _run(tmp_path, rtw):
+def _run(tmp_path, rtw, bitdly=None):
     if shutil.which("tclsh") is None:
         pytest.skip("no tclsh")
     env = dict(os.environ)
     env.pop("OTPU_LITEDRAM_RTW", None)
+    env.pop("OTPU_LITEDRAM_BITDLY", None)
     if rtw is not None:
         env["OTPU_LITEDRAM_RTW"] = rtw
+    if bitdly is not None:
+        env["OTPU_LITEDRAM_BITDLY"] = bitdly
     script = f"source {{{TCL}}}\nputs [litedram_core_file {{{ROOT}}} {{{tmp_path}}}]\n"
     f = tmp_path / "run.tcl"
     f.write_text(script)
@@ -51,6 +54,33 @@ def test_rtw4_changes_only_the_two_counter_loads(tmp_path):
     # the counter is 2 bits wide: 3 fits
     for ch in (0, 1):
         assert f"reg     [1:0] litedramcore{ch}_trtwcon_count = 2'd0;" in b
+
+
+def test_bitdly_gates_each_dq_idelay_by_its_bit(tmp_path):
+    """OTPU_LITEDRAM_BITDLY=1: each of the 144 DQ IDELAYE2's CE and LD also needs its bit
+    (dq % 8) in ddrphy_dly_sel_bits; nothing else changes (with rtw 4: those two lines as well)."""
+    for rtw, extra in ((None, 0), ("4", 2)):
+        r = _run(tmp_path, rtw, "1")
+        assert r.returncode == 0, r.stderr
+        out = Path(r.stdout.strip().splitlines()[-1])
+        a, b = CORE.read_text().splitlines(), out.read_text().splitlines()
+        assert len(a) == len(b)
+        diff = [(x, y) for x, y in zip(a, b) if x != y]
+        assert len(diff) == 2 * 144 + extra
+        ce = [(x, y) for x, y in diff if ".CE " in x]
+        assert len(ce) == 144
+        for x, y in ce:
+            m = re.fullmatch(r"\t\.CE       \(\(wl7ddrphy(\d)_dly_sel_storage\[(\d+)\] & "
+                             r"wl7ddrphy\1_rdly_dq_inc_re\)\),", x)
+            assert m, x
+            assert "_dly_sel_bits_storage[" in y
+        # bit = dq % 8 of the instance's IDATAIN
+        text = out.read_text()
+        for p, n in ((0, 0), (0, 13), (1, 71)):
+            i = text.index(f"(wl7ddrphy{p}_dq_i{n}),")
+            assert f"wl7ddrphy{p}_dly_sel_bits_storage[{n % 8}]" in text[i - 200:i]
+    r = _run(tmp_path, None, "2")
+    assert r.returncode != 0 and "0 or 1" in r.stderr
 
 
 def test_other_values_refused(tmp_path):

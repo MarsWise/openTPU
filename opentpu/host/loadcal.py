@@ -521,6 +521,107 @@ def refine(b, out: dict, data: Path | None = None, seconds: float = REFINE_SECON
     return out
 
 
+ENV_DESKEW = "OTPU_BIT_DESKEW"
+
+
+def deskew_wanted(env: str | None = None) -> bool:
+    """deskew() after each center() (calibrate_until): OTPU_BIT_DESKEW=1, on a bitstream whose
+    PHY moves one DQ bit's IDELAY on its own (litedram_rtw.tcl OTPU_LITEDRAM_BITDLY=1: the
+    ddrphy_dly_sel_bits mask gates each IDELAYE2's CE and LD, not only the bitslips). On any
+    other build the bit's moves move its whole lane: the scan finds nothing to centre."""
+    v = os.environ.get(ENV_DESKEW, "0") if env is None else env
+    return v not in ("", "0", "off", "no")
+
+
+def set_bit_tap(k, m: int, i: int, v: int) -> None:
+    """Bit i of lane m of channel k at read tap v (the PHY's per-bit IDELAY: dly_sel_bits masks
+    the lane's rst / inc strobes); the mask back to every bit."""
+    k.w("ddrphy_dly_sel", 1 << m)
+    k.w("ddrphy_dly_sel_bits", 1 << i)
+    k.w("ddrphy_rdly_dq_rst", 1)
+    for _ in range(v):
+        k.w("ddrphy_rdly_dq_inc", 1)
+    k.w("ddrphy_dly_sel_bits", 0xFF)
+    k.w("ddrphy_dly_sel", 0)
+
+
+def bit_centres(errs: list, lane_tap: int, min_window: int = MIN_WINDOW) -> list:
+    """Per bit (errs[i][tap]: the lane's wrong beats with bit i alone at `tap`, the others at the
+    lane's tap): the centre of its window, or the lane's tap where the bit's window is narrower
+    than min_window (or does not hold the lane's tap: a scan the other bits spoiled)."""
+    out = []
+    for e in errs:
+        start, n, ctr = window(e)
+        ok = n >= min_window and start <= lane_tap < start + n
+        out.append(ctr if ok else lane_tap)
+    return out
+
+
+def deskew(b, out: dict, data: Path | None = None, reps: int = 4, mib: int = 32,
+           max_taps: int = 32, log=print) -> dict:
+    """Each DQ bit of the narrow lanes (window max_taps or narrower; all with the default) at the
+    centre of its own eye under the load, where the PHY has per-bit IDELAYs (deskew_wanted): for
+    bit i of every such lane at once, its tap scanned over the IDELAY's 32 with the lane's other
+    bits at the lane's tap (the BIST's lane counts are then that bit's), its window's centre
+    taken (bit_centres). The load runs through the scans (center's); adds "bits" (the eight
+    taps) to the lanes it moved. Expects center()'s DRAM and taps."""
+    from . import memcal
+    from .board import CH_BYTES, device_config
+    data = data or memcal.DATA
+    t = b.t
+    c = memcal.csr(t, data)
+    chans = [ddrcal.Chan(c, ch) for ch in (0, 1)]
+    hz = sys_hz(data)
+    info = b.info()
+    ch_beats = ((info.get("cfg") or {}).get("channel_bytes") or CH_BYTES) // 64
+    base, region = ch_beats * 3 // 4, ch_beats // 4
+    beats = min(region, mib << 14)
+    sel = {ch: [m for m, x in enumerate(out["channels"][ch]["lanes"])
+                if not x["narrow"] and x["start"] is not None and x["taps"] <= max_taps]
+           for ch in (0, 1)}
+    if not any(sel.values()):
+        return out
+    bist_write(chans, base, region, hz)
+    cfg = device_config(info, DRAM_BYTES=1 << 30)
+    kind, rows = load_kind()
+    img, lay, prog = build(cfg, rows=rows, kind=kind)
+    b.write(0, img)
+    b.load(lay["prog"], prog)
+    b.start()
+    taps = {ch: [x["tap"] for x in out["channels"][ch]["lanes"]] for ch in (0, 1)}
+    errs = {ch: {m: [[0] * NTAPS for _ in range(8)] for m in sel[ch]} for ch in (0, 1)}
+    try:
+        for i in range(8):
+            for _ in range(reps):
+                for tap in range(NTAPS):
+                    for ch, k in enumerate(chans):
+                        for m in sel[ch]:
+                            set_bit_tap(k, m, i, tap)
+                    for ch, k in enumerate(chans):
+                        _bist(k, base, beats, 1)
+                    for ch, k in enumerate(chans):
+                        r = ddrcal.bist_wait(k, beats, 1, hz, timeout=120)
+                        for m in sel[ch]:
+                            errs[ch][m][i][tap] += r["lanes"][m]
+            for ch, k in enumerate(chans):          # bit i back at its lane's tap
+                for m in sel[ch]:
+                    set_bit_tap(k, m, i, taps[ch][m])
+    finally:
+        b.stop()
+    for ch, k in enumerate(chans):
+        for m in sel[ch]:
+            bits = bit_centres(errs[ch][m], taps[ch][m])
+            for i, v in enumerate(bits):
+                set_bit_tap(k, m, i, v)
+            x = out["channels"][ch]["lanes"][m]
+            x["bits"] = bits
+            x["bit_windows"] = [window(e)[1] for e in errs[ch][m]]
+            log(f"DDR3 channel {ch} lane {m}: bits' taps {bits} (lane {taps[ch][m]}), "
+                f"their windows {x['bit_windows']}")
+    memcal.ecc(t, clear=True, data=data)
+    return out
+
+
 def calibrate_until(b, min_window: int = 4, tries: int = 5, log=print) -> dict:
     """The core's calibration again (memcal.selfcal_again), zeros over DRAM, center() under the
     load, repeated until every lane's window under the load is min_window taps or more, at most
@@ -535,6 +636,8 @@ def calibrate_until(b, min_window: int = 4, tries: int = 5, log=print) -> dict:
         memcal.selfcal_again(b.t, log=lambda *a, **k: None)
         b.scrub(force=True)
         out = center(b, log=lambda *a, **k: None)
+        if deskew_wanted():
+            deskew(b, out, log=log)
         if refine_wanted():
             refine(b, out, log=log)
         w = [[x["taps"] for x in out["channels"][ch]["lanes"]] for ch in (0, 1)]

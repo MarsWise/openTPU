@@ -225,3 +225,27 @@ def test_refine_picks_the_cleanest_tap_under_the_load():
     assert pick({10: (0, 1), 11: (40, 0)}, 10) == 11                            # an uncorrectable loses
     assert pick({11: (0, 0), 12: (0, 0), 13: (0, 0)}, 12) == 12
     assert not refine_wanted("0") and refine_wanted("1")
+
+
+def test_bit_centres_and_the_per_bit_tap_strobes():
+    """deskew's choice per bit (bit_centres): its own window's centre, or the lane's tap where the
+    bit's window is narrow or misses the lane's tap; set_bit_tap's CSR sequence (the bit's mask
+    around the lane's rst / inc strobes, every bit selected again after)."""
+    from opentpu.host.loadcal import bit_centres, set_bit_tap
+    good = [5 if t < 9 or t > 16 else 0 for t in range(32)]          # 9 .. 16: centre 12
+    late = [5 if t < 12 or t > 18 else 0 for t in range(32)]         # 12 .. 18: centre 15
+    narrow = [5 if t not in (12, 13) else 0 for t in range(32)]
+    away = [5 if t < 20 or t > 26 else 0 for t in range(32)]         # misses the lane's tap 12
+    assert bit_centres([good, late, narrow, away], 12) == [12, 15, 12, 12]
+
+    class K:
+        def __init__(self):
+            self.log = []
+
+        def w(self, n, v):
+            self.log.append((n, v))
+    k = K()
+    set_bit_tap(k, 3, 5, 2)
+    assert k.log == [("ddrphy_dly_sel", 8), ("ddrphy_dly_sel_bits", 32), ("ddrphy_rdly_dq_rst", 1),
+                     ("ddrphy_rdly_dq_inc", 1), ("ddrphy_rdly_dq_inc", 1),
+                     ("ddrphy_dly_sel_bits", 0xFF), ("ddrphy_dly_sel", 0)]

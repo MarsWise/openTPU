@@ -106,6 +106,8 @@ $buildEnv = @{
     OTPU_INCR_DIRECTIVE = $(if ($env:OTPU_INCR_DIRECTIVE) { $env:OTPU_INCR_DIRECTIVE } else { '' })
     # the LiteDRAM core's read-to-write turnaround (litedram_rtw.tcl, r8_build_rtw4.cmd): 3 unless set
     OTPU_LITEDRAM_RTW = $(if ($env:OTPU_LITEDRAM_RTW) { $env:OTPU_LITEDRAM_RTW } else { '' })
+    # each DQ bit's read IDELAY on its own (litedram_rtw.tcl, r8_build_bitdly.cmd): off unless set
+    OTPU_LITEDRAM_BITDLY = $(if ($env:OTPU_LITEDRAM_BITDLY) { $env:OTPU_LITEDRAM_BITDLY } else { '' })
     OTPU_STAGE_REPORT_DIR = (Join-Path $OutDir 'reports\stages')
 }
 # capabilities left out of the build (OTPU_DROP_FEATURES, e.g. "TCQ TD5 TBIN TBGSC" or
