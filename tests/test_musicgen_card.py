@@ -40,9 +40,22 @@ def test_teacher_forced_logits_on_the_device_match_fp32():
     with MG.device_context(runner, cov):
         got = MG.teacher_forced(m, ids, mask, codes)
     assert MG.cosine(got.numpy(), want.numpy()) > 0.998
-    d, h = cov.total("device"), cov.total("host")
-    assert d > 20 * h > 0                        # T5's biased attention is the host MACs: counted, not hidden
-    assert any(op == "sdpa" for (w, op) in cov.macs if w == "host")
+    assert cov.total("device") > 0 and cov.total("host") == 0, cov.report()   # T5's biased attention on the device too
+
+
+def test_encodec_decode_on_the_device_matches_fp32():
+    """EnCodec's decoder (convolutions, transposed convolutions, ELU, the two-layer LSTM) on the ISA."""
+    m = tiny()
+    codes = torch.randint(0, 64, (1, 1, 2, 6))
+    with torch.no_grad():
+        want = m.audio_encoder.decode(codes, [None]).audio_values
+    runner = TD.Runner("isa", cfg=lean_config())
+    cov = TD.Coverage()
+    MG.to_device_all(m, runner, cov)
+    with MG.device_context(runner, cov), torch.no_grad():
+        got = m.audio_encoder.decode(codes, [None]).audio_values
+    assert MG.cosine(got.numpy(), want.numpy()) > 0.99
+    assert cov.calls[("device", "linear")] >= 4 and cov.total("host") == 0, cov.report()
 
 
 def test_device_ops_add_of_zero_does_not_divide_by_zero():

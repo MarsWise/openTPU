@@ -734,6 +734,9 @@ class DeviceAttention:
         import torch
         B, H, Lq, d = query.shape
         Lk = key.shape[2]
+        pb = kwargs.get("position_bias")
+        if pb is not None:                  # T5: an additive bias per head (relative positions) plus the mask
+            return self._hf_bias(query, key, value, attention_mask, pb, scaling), None
         if attention_mask is None:
             m = torch.ones(B, Lq, Lk, dtype=torch.bool)
             causal = kwargs.get("is_causal")
@@ -750,6 +753,33 @@ class DeviceAttention:
         y = self(m, B, d, query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
                  heads=(H, key.shape[1]), scale=scaling)
         return y.reshape(B, Lq, H, d), None
+
+    def _hf_bias(self, query, key, value, attention_mask, position_bias, scaling):
+        """softmax(q k^T * scaling + position_bias + mask) v on the device (sdpa_bias, a bias per head: HB = H); query
+        [B, H, Lq, d], key / value [B, KVH, Lk, d], position_bias [1 or B, H, Lq, Lk], attention_mask additive or boolean
+        or None -> [B, Lq, H, d]."""
+        import torch
+        from .kernels import sdpa as A
+        B, H, Lq, d = query.shape
+        KVH, Lk = key.shape[1], key.shape[2]
+        bias = position_bias.detach().float()
+        if attention_mask is not None:
+            am = attention_mask.detach()
+            am = torch.where(am, 0.0, -torch.inf) if am.dtype == torch.bool else am.float()
+            bias = bias + am                    # (a layout step on the host: the two additive terms as one bias array)
+        bias = bias.expand(B, H, Lq, Lk).cpu().numpy()
+        scale = d ** -0.5 if scaling is None else float(scaling)
+        dp = A.up(d, self.runner.cfg.D)
+        outs = []
+        for b in range(B):
+            if not np.isfinite(bias[b]).any(axis=-1).all():
+                raise NotImplementedError("a query row that sees no key")
+            q = query[b].transpose(0, 1).detach().float().cpu().numpy()
+            k = key[b].transpose(0, 1).detach().float().cpu().numpy()
+            v = value[b].transpose(0, 1).detach().float().cpu().numpy()
+            outs.append(self._run_bias(q, k, v, np.ascontiguousarray(bias[b], np.float32), H, KVH, d, dp, scale))
+            self.cov.add("device", "attention", 2 * H * Lq * Lk * d)
+        return torch.from_numpy(np.stack(outs)).reshape(B, Lq, H, d).to(query.dtype)
 
     def __call__(self, attention_mask, batch_size, head_dim, query_states, key_states,
                  value_states, heads=None, scale=None):
@@ -863,6 +893,12 @@ def hf_attention(model, att: DeviceAttention, name: str = "opentpu") -> int:
     Returns the number of configs switched."""
     from transformers import AttentionInterface
     AttentionInterface.register(name, att.hf)
+    try:                                    # transformers 5 builds no mask at all for an attention name without a mask
+        #                                     function (padding, causal and sliding windows lost): sdpa's boolean masks
+        from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+        AttentionMaskInterface.register(name, sdpa_mask)
+    except ImportError:                     # (transformers 4: the mask is built whatever the name)
+        pass
     n = 0
     for m in model.modules():
         c = getattr(m, "config", None)
@@ -870,6 +906,65 @@ def hf_attention(model, att: DeviceAttention, name: str = "opentpu") -> int:
             c._attn_implementation = name
             n += 1
     return n
+
+
+class DeviceLSTM:
+    """Replaces an nn.LSTM's forward (unidirectional, no projection; EnCodec's): per layer the input gates of every step
+    as one device MM (x W_ih^T + b_ih + b_hh), then at each step the recurrent MM h W_hh^T on the device and the cell
+    (sigmoid / tanh gates, c = f c + i g, h = o tanh c) as torch elementwise ops -- on the device under device_ops (the
+    card scripts run inside it), on the host otherwise (counted there by host_counter's elementwise tally)."""
+
+    def __init__(self, lstm, runner: Runner, cov: Coverage, name: str = "", wsplit: bool = False):
+        import torch.nn as nn
+        if lstm.bidirectional or lstm.proj_size or lstm.mode != "LSTM":
+            raise NotImplementedError("DeviceLSTM: a bidirectional or projected LSTM")
+        self.batch_first, self.L, self.Hd = lstm.batch_first, lstm.num_layers, lstm.hidden_size
+        self.ih, self.hh = [], []
+        for l in range(self.L):
+            wi, wh = getattr(lstm, f"weight_ih_l{l}"), getattr(lstm, f"weight_hh_l{l}")
+            bi = getattr(lstm, f"bias_ih_l{l}", None)
+            bh = getattr(lstm, f"bias_hh_l{l}", None)
+            li = nn.Linear(wi.shape[1], wi.shape[0], bias=True)
+            lh = nn.Linear(wh.shape[1], wh.shape[0], bias=False)
+            with __import__("torch").no_grad():
+                li.weight.copy_(wi)
+                li.bias.zero_()
+                if bi is not None:
+                    li.bias.add_(bi)
+                if bh is not None:
+                    li.bias.add_(bh)
+                lh.weight.copy_(wh)
+            self.ih.append(DeviceLinear(li, runner, cov, f"{name}.ih{l}", wsplit))
+            self.hh.append(DeviceLinear(lh, runner, cov, f"{name}.hh{l}", wsplit))
+
+    def __call__(self, x, hx=None):
+        import torch
+        if self.batch_first:
+            x = x.transpose(0, 1)
+        T, B, _ = x.shape
+        H = self.Hd
+        h0 = hx[0] if hx is not None else torch.zeros(self.L, B, H, dtype=x.dtype)
+        c0 = hx[1] if hx is not None else torch.zeros(self.L, B, H, dtype=x.dtype)
+        hs, cs = [], []
+        y = x
+        for l in range(self.L):
+            gi = self.ih[l](y.contiguous())                      # [T, B, 4H]
+            h, c = h0[l].contiguous(), c0[l].contiguous()
+            out = []
+            for t in range(T):
+                g = gi[t] + self.hh[l](h)
+                i, f, gg, o = g.split(H, dim=-1)
+                i, f, o = torch.sigmoid(i.contiguous()), torch.sigmoid(f.contiguous()), torch.sigmoid(o.contiguous())
+                gg = torch.tanh(gg.contiguous())
+                c = f * c + i * gg
+                h = o * torch.tanh(c)
+                out.append(h)
+            y = torch.stack(out)
+            hs.append(h)
+            cs.append(c)
+        if self.batch_first:
+            y = y.transpose(0, 1)
+        return y, (torch.stack(hs), torch.stack(cs))
 
 
 class DeviceRows:
@@ -1209,6 +1304,9 @@ def to_device(model, runner: Runner, cov: Coverage, select=None, wsplit: bool = 
         elif convs and isinstance(m, nn.Conv1d) and m.groups > 1:
             continue          # a depthwise Conv1d is not on a kernel here (LFM's short conv goes through patch_lfm_causal_conv; a call that
             #                   still reaches the host's conv1d is counted there by host_counter)
+        elif isinstance(m, nn.LSTM) and not m.bidirectional and not m.proj_size:
+            m.forward = DeviceLSTM(m, runner, cov, name, wsplit)
+            n += 1
         elif convs and isinstance(m, (nn.Conv1d, nn.ConvTranspose1d)):
             kind = DeviceConv1d if isinstance(m, nn.Conv1d) else DeviceConvTranspose1d
             m.forward = kind(m, runner, cov, name, wsplit)

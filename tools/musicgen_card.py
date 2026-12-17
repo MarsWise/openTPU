@@ -1,8 +1,9 @@
 """MusicGen text-to-music on the device through torchdev: the T5 text encoder's, the decoder's (self- and cross-attention, MLP,
 the four codebook heads) and the EnCodec decoder's linears and convolutions, LayerNorms, GELU / ReLU, residual adds and the
-decoder's attention run as device kernels; the host does the token loop (greedy here), the delay pattern, the codebook-embedding
-lookups, T5's relative-position-bias attention (additive-bias attention has no device kernel yet) and the EnCodec LSTM (no
-torchdev LSTM module yet). Every host matmul-family op is counted and the audit block says NOT FPGA-NATIVE accordingly.
+decoder's attention, T5's relative-position-bias attention (sdpa_bias, a bias per head) and the EnCodec LSTM (torchdev
+DeviceLSTM: the gate MMs on the device, the cell's elementwise ops under device_ops) run as device kernels; the host does the
+token loop (greedy here), the delay pattern, the codebook-embedding lookups and the classifier-free-guidance mix. Every host
+matmul-family op is counted and the audit block says NOT FPGA-NATIVE if any remains.
 
     python tools/musicgen_card.py MODEL_DIR [--backend isa|board] [--frames 25] [--prompt "..."] [--out out.wav]
 
@@ -32,12 +33,12 @@ def cosine(a, b) -> float:
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
 
 
-def to_device_all(model, runner, cov):
+def to_device_all(model, runner, cov, wsplit=False):
     """Every Linear / Conv of the text encoder, decoder and audio decoder; the decoder's and the audio side's rows ops; the decoder's attention."""
     from opentpu import torchdev as TD
-    n = TD.to_device(model, runner, cov, rows=True)
+    n = TD.to_device(model, runner, cov, rows=True, wsplit=wsplit)
     H = model.decoder.config.num_attention_heads
-    TD.hf_attention(model.decoder, TD.DeviceAttention(runner, cov, H, H))
+    TD.hf_attention(model, TD.DeviceAttention(runner, cov, H, H))   # the decoder's and T5's (position_bias)
     return n
 
 
@@ -64,6 +65,7 @@ def main() -> int:
     ap.add_argument("--prompt", default="80s pop track with bassy drums and synth")
     ap.add_argument("--out", default="musicgen.wav")
     ap.add_argument("--dev", default="/dev/xdma0")
+    ap.add_argument("--wsplit", action="store_true", help="int8 hi + lo weight halves (about 16-bit weights)")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args()
@@ -73,8 +75,8 @@ def main() -> int:
     from opentpu import torchdev as TD
     from vit_card import placement_from
     proc = AutoProcessor.from_pretrained(a.model)
-    model = MusicgenForConditionalGeneration.from_pretrained(a.model, attn_implementation="eager").eval()
-    ref = MusicgenForConditionalGeneration.from_pretrained(a.model, attn_implementation="eager").eval()
+    model = MusicgenForConditionalGeneration.from_pretrained(a.model, attn_implementation="eager", use_safetensors=True).eval()
+    ref = MusicgenForConditionalGeneration.from_pretrained(a.model, attn_implementation="eager", use_safetensors=True).eval()
     inp = proc(text=[a.prompt], return_tensors="pt")
     fails = 0
 
@@ -103,7 +105,7 @@ def main() -> int:
         print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
         runner = TD.Runner("board", cfg=device_config(info), board=board)
     cov = TD.Coverage()
-    n = to_device_all(model, runner, cov)
+    n = to_device_all(model, runner, cov, a.wsplit)
     print(f"{n} modules on the device", flush=True)
     # 2. the device's own greedy generation
     t0 = time.time()
@@ -127,7 +129,7 @@ def main() -> int:
         PL.ecc = e1
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     placement_from(cov, PL)
-    PL.host("token loop, delay pattern, embedding lookups, greedy pick", "pick", "host (generate())")
+    PL.host("token loop, delay pattern, embedding lookups, guidance mix, greedy pick", "pick", "host (generate())")
     print(PL.report(), flush=True)
     ST.audit_print(PL, "MusicGen small (decoder, T5, EnCodec decode)", cycles=runner.cycles,
                    reference=f"HF fp32 greedy waveform cosine {wav_cos:.5f}")
