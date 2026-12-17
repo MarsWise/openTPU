@@ -107,10 +107,11 @@ def _rot(v, cos, sin):
     return v * cos + rh * sin
 
 
-def reference_logits(spec: Spec, W, tokens) -> np.ndarray:
+def reference_logits(spec: Spec, W, tokens, embeds: dict | None = None) -> np.ndarray:
     """fp32 numpy forward of the whole sequence (causal); logits [T, vocab]. W maps the
     checkpoint's names (spec.prefix ...) to arrays (a lazy loader's mapping is fine: each
-    tensor is read once a layer)."""
+    tensor is read once a layer). embeds: {position: row [hidden]} in place of those
+    positions' token embeddings (LFM3-VL's image rows, the projector's output)."""
     tokens = list(tokens)
     P = spec.prefix
     T, d, H, K = len(tokens), spec.head_dim, spec.hidden, spec.conv_k
@@ -118,6 +119,8 @@ def reference_logits(spec: Spec, W, tokens) -> np.ndarray:
     f32 = lambda a: np.asarray(a, np.float32)                       # noqa: E731
     emb = W[P + "embed_tokens.weight"]
     x = f32(np.stack([np.asarray(emb[t], np.float32) for t in tokens]))
+    for i, r in (embeds or {}).items():
+        x[i] = np.asarray(r, np.float32).reshape(H)
     pos = np.arange(T)
     causal = pos[None, :] <= pos[:, None]
     for i, kind in enumerate(spec.kinds):

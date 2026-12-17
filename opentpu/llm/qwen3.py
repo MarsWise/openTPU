@@ -2957,8 +2957,11 @@ class Engine:
             else None
         return self.steer_key
 
-    def step(self, token: int, on_start=None, sink=None) -> np.ndarray:
+    def step(self, token: int, on_start=None, sink=None, x=None) -> np.ndarray:
         """Feed one token at the next position; returns the logits [vocab] for the next one.
+        x: the position's input row [hidden] given by the host in place of the token's
+        embedding (a multimodal row: LFM3-VL's projector output); that position runs the
+        host-input program (compile_step without a token), whatever the engine's mode.
         on_start() is called once the device runs (host work that can overlap the run: the
         chat hands the previous token to its interface there). sink (a sampler's
         pick.stream(context), chat.sampler) gets the logits too: begin(vocab), then feed(lo,
@@ -2968,12 +2971,20 @@ class Engine:
         if self.pos >= self.cap:
             raise RuntimeError("KV cache full")
         io, S = self.image.io, self.cfg.S
-        dec = self._decode(self.pos)
-        if dec is None and self.device_inputs:  # the token's inputs from the image's tables
+        dec = None if x is not None else self._decode(self.pos)
+        if x is not None:
+            x = F.ftz(np.asarray(x, np.float32).reshape(-1))
+            if x.size != self.spec.hidden:
+                raise ValueError(f"x: {x.size} values, the model's rows have {self.spec.hidden}")
+        if dec is None and self.device_inputs and x is None:  # the token's inputs from the image's tables
             progs, kw = self._compile(self.pos, token), {}
         elif dec is None:
-            x = F.ftz(self.embed[token].astype(np.float32))
-            cos, sin = self._rope[0][self.pos], self._rope[1][self.pos]
+            if x is None:
+                x = F.ftz(self.embed[token].astype(np.float32))
+            if self._rope is not None:
+                cos, sin = self._rope[0][self.pos], self._rope[1][self.pos]
+            else:                           # (device inputs: a host row at this position, x)
+                cos, sin = rope_tables(self.spec, self.pos)
             if io["cos"] == io["x"] + x.nbytes and io["sin"] == io["cos"] + cos.nbytes:
                 parts = [(io["x"], np.concatenate([x, cos, sin]))]      # one transfer
             else:
