@@ -213,3 +213,15 @@ def test_choose_slips_keeps_the_calibrated_bitslip_on_a_tie():
     assert lanes[0]["slip"] == -1 and lanes[0]["taps"] == 4
     lanes = L.choose_slips({0: scan(11, 13), -1: scan(5, 9), 1: scan(1, 5)}, [12], can)
     assert lanes[0]["slip"] == 1                       # equal moved windows: the lower centre
+
+
+def test_refine_picks_the_cleanest_tap_under_the_load():
+    """refine's choice (pick): the fewest uncorrectable, then corrected words; between clean taps
+    the BIST centre (the nearest to it); r5x ed482f26's channel 0 lane 0 (2026-12-17): edges of a
+    3-tap window corrected words under a decode, the centre none."""
+    from opentpu.host.loadcal import pick, refine_wanted
+    assert pick({11: (10, 0), 12: (0, 0), 13: (188, 0)}, 12) == 12
+    assert pick({11: (0, 0), 12: (3, 0), 13: (0, 0), 14: (9, 0)}, 12) == 11      # (tie: nearer, lower)
+    assert pick({10: (0, 1), 11: (40, 0)}, 10) == 11                            # an uncorrectable loses
+    assert pick({11: (0, 0), 12: (0, 0), 13: (0, 0)}, 12) == 12
+    assert not refine_wanted("0") and refine_wanted("1")

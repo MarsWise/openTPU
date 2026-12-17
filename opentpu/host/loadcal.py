@@ -453,6 +453,74 @@ def center(b, log=print, data: Path | None = None, reps: int = REPS, mib: int = 
     return out
 
 
+REFINE_MAX = 4              # lanes whose window under load is this narrow or narrower are refined
+REFINE_SECONDS = 6.0        # the load's run per candidate tap (refine)
+ENV_REFINE = "OTPU_LOAD_REFINE"
+
+
+def refine_wanted(env: str | None = None) -> bool:
+    """refine() after each center() (calibrate_until): OTPU_LOAD_REFINE=1."""
+    v = os.environ.get(ENV_REFINE, "0") if env is None else env
+    return v not in ("", "0", "off", "no")
+
+
+def pick(errs: dict, centre: int) -> int:
+    """The tap of the fewest ECC events under the load: uncorrectable first, then corrected,
+    then the nearest to the BIST window's centre (a tie of clean taps keeps the centre)."""
+    return min(errs, key=lambda t: (errs[t][1], errs[t][0], abs(t - centre), t))
+
+
+def refine(b, out: dict, data: Path | None = None, seconds: float = REFINE_SECONDS,
+           max_taps: int = REFINE_MAX, log=print) -> dict:
+    """The narrow lanes' taps from the core's own reads (ECC) under the load, not the BIST's:
+    on r5x lean ed482f26 (2026-12-17, tools/ddr_lane_sweep.py) channel 0 lane 0's BIST window
+    under the load was 3 taps (11 .. 13) in two calibrations, centre 12; under a Qwen3.5-2B
+    decode tap 12 read clean and both edges corrected words (11: 8-10, 13: 101-188 a
+    decode), outside the window thousands and uncorrectable ones. Each lane of `out` (center's)
+    whose window is max_taps or narrower runs the load at every tap of its window (the other
+    lanes at center's taps), the ECC counters cleared before and read after, `seconds` a tap;
+    the lane takes pick()'s tap. The window's own taps only (outside it the reads hang on
+    uncorrectable words). Adds "refined" to those lanes; ends with the counters cleared.
+    Expects center() to have run (its taps and DRAM)."""
+    from . import memcal
+    from .board import device_config
+    data = data or memcal.DATA
+    t = b.t
+    c = memcal.csr(t, data)
+    chans = [ddrcal.Chan(c, ch) for ch in (0, 1)]
+    info = b.info()
+    cfg = device_config(info, DRAM_BYTES=1 << 30)
+    kind, rows = load_kind()
+    img, lay, prog = build(cfg, rows=rows, kind=kind)
+    b.write(0, img)
+    b.load(lay["prog"], prog)
+    taps = [[x["tap"] for x in out["channels"][ch]["lanes"]] for ch in (0, 1)]
+    for ch in (0, 1):
+        for m, x in enumerate(out["channels"][ch]["lanes"]):
+            if x["narrow"] or x["start"] is None or x["taps"] > max_taps:
+                continue
+            errs = {}
+            for tap in range(x["start"], x["start"] + x["taps"]):
+                set_taps(chans[ch], [tap if j == m else v for j, v in enumerate(taps[ch])])
+                memcal.ecc(t, clear=True, data=data)
+                b.start()
+                time.sleep(seconds)
+                b.stop()
+                e = memcal.ecc(t, data=data)
+                errs[tap] = tuple(e[ch]) if e else (0, 0)
+            best = pick(errs, x["tap"])
+            taps[ch][m] = best
+            set_taps(chans[ch], taps[ch])
+            x["refined"] = {"errs": {str(k): list(v) for k, v in errs.items()}, "from": x["tap"],
+                            "tap": best}
+            x["tap"] = best
+            log(f"DDR3 channel {ch} lane {m}: window {x['start']}..{x['start'] + x['taps'] - 1}, "
+                f"ECC under the load a tap {errs}: tap {best}"
+                + ("" if best == x["refined"]["from"] else f" (BIST centre {x['refined']['from']})"))
+    memcal.ecc(t, clear=True, data=data)
+    return out
+
+
 def calibrate_until(b, min_window: int = 4, tries: int = 5, log=print) -> dict:
     """The core's calibration again (memcal.selfcal_again), zeros over DRAM, center() under the
     load, repeated until every lane's window under the load is min_window taps or more, at most
@@ -467,6 +535,8 @@ def calibrate_until(b, min_window: int = 4, tries: int = 5, log=print) -> dict:
         memcal.selfcal_again(b.t, log=lambda *a, **k: None)
         b.scrub(force=True)
         out = center(b, log=lambda *a, **k: None)
+        if refine_wanted():
+            refine(b, out, log=log)
         w = [[x["taps"] for x in out["channels"][ch]["lanes"]] for ch in (0, 1)]
         m = min(min(x) for x in w)
         out["tries"], out["min_window"] = i, m
