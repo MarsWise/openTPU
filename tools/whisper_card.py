@@ -56,6 +56,7 @@ def main(argv=None) -> int:
     ap.add_argument("--new", type=int, default=64, help="the transcript's tokens at most")
     ap.add_argument("--language", default="en")
     ap.add_argument("--dev", default="/dev/xdma0")
+    ap.add_argument("--wsplit", action="store_true", help="int8 hi + lo weight halves (about 16-bit weights)")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args(argv)
@@ -101,9 +102,9 @@ def main(argv=None) -> int:
         print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
         runner = TD.Runner("board", cfg=device_config(info), board=board)
     cov = TD.Coverage()
-    moved = TD.to_device(m, runner, cov, rows=True, embeds=True)
+    moved = TD.to_device(m, runner, cov, rows=True, wsplit=a.wsplit, embeds=True)
     TD.hf_attention(m, TD.DeviceAttention(runner, cov, 1, 1))
-    print(f"{moved} modules on the device", flush=True)
+    print(f"{moved} modules on the device (weights {'int8 hi + lo' if a.wsplit else 'int8'})", flush=True)
     with contextlib.ExitStack() as st, torch.no_grad():
         st.enter_context(TD.host_counter(cov))
         st.enter_context(TD.device_ops(runner, cov, min_elems=1))
