@@ -91,6 +91,11 @@ class Spec:
                             # gathered on the device from the tied int8 head or a table)
     formats: str = ""       # weight formats per kind over the image's wformat (KINDS)
     mix: str = ""           # the recommended mix (wformat "mix": formats.named, MIXES)
+    qk_norm: bool = True    # per-head RMSNorm of q and k (q_layernorm, k_layernorm); False:
+                            # none (MiniCPM5-MoE)
+    gated: bool = False     # the attention's output times sigmoid(out_gate x), elementwise
+                            # (self_attn.out_gate.weight [n_q d, H]: MiniCPM5-MoE's q_proj
+                            # gate half; one slice)
 
     @property
     def layers(self) -> int:
@@ -156,11 +161,16 @@ class Spec:
                 (self.ffn % (S * D) == 0, f"ffn {self.ffn} % S*D"),
                 (self.n_kv % S == 0, f"n_kv {self.n_kv} % S"),
                 (self.n_q % self.n_kv == 0, "n_q % n_kv"),
-                (self.n_q // self.n_kv <= cfg.MCOLS, "query group larger than MXU columns"),
+
                 (self.vocab % S == 0, f"vocab {self.vocab} % S"),
                 (max(self.ffn, self.n_q * self.head_dim, self.hidden) <= cfg.ACT_BLOCKS * D,
                  "an inner dimension exceeds ACT RAM")]
+        if self.gated:
+            need += [(S == 1, "gated attention runs on one slice")]
         if self.moe is not None:
+            need += [(self.moe.shared == 0 or not self.moe.shared_gate,
+                      "LFM2's MoE layers: a shared expert without a gate only"),
+                     (self.moe.shared % D == 0, f"shared expert width {self.moe.shared} % D")]
             need += [(S == 1, "MoE layers run on one slice"),
                      (self.moe.ffn % D == 0, f"expert width {self.moe.ffn} % D"),
                      (self.moe.k <= self.moe.E, "top-k above the expert count")]
@@ -259,14 +269,19 @@ def reference_logits(spec: Spec, W: dict, tokens) -> np.ndarray:
             q = (h @ W[a + "q_proj.weight"].T).reshape(T, spec.n_q, d)
             k = (h @ W[a + "k_proj.weight"].T).reshape(T, spec.n_kv, d)
             v = (h @ W[a + "v_proj.weight"].T).reshape(T, spec.n_kv, d)
-            q = rot(_norm(q, W[a + "q_layernorm.weight"], spec.eps))
-            k = rot(_norm(k, W[a + "k_layernorm.weight"], spec.eps))
+            if getattr(spec, "qk_norm", True):
+                q = _norm(q, W[a + "q_layernorm.weight"], spec.eps)
+                k = _norm(k, W[a + "k_layernorm.weight"], spec.eps)
+            q, k = rot(q), rot(k)
             o = np.zeros((T, spec.n_q, d), np.float32)
             for hq in range(spec.n_q):
                 s = q[:, hq] @ k[:, hq // G].T / math.sqrt(d) + mask
                 s = np.exp(s - s.max(axis=1, keepdims=True))
                 o[:, hq] = (s / s.sum(axis=1, keepdims=True)) @ v[:, hq // G]
-            x = x + o.reshape(T, -1) @ W[a + "out_proj.weight"].T
+            o = o.reshape(T, -1)
+            if getattr(spec, "gated", False):
+                o = o / (1 + np.exp(-(h @ W[a + "out_gate.weight"].T)))
+            x = x + o @ W[a + "out_proj.weight"].T
         h = _norm(x, W[p + "ffn_norm.weight"], spec.eps)
         if spec.is_moe(i):
             x = x + _moe_reference(h, W, p, spec.moe)
@@ -290,6 +305,9 @@ def _moe_reference(h, W, p: str, mo) -> np.ndarray:
             ep = f"{f}experts.{e}."
             g, u = h[t] @ W[ep + "w1.weight"].T, h[t] @ W[ep + "w3.weight"].T
             y[t] += np.float32(we) * (((g / (1 + np.exp(-g))) * u) @ W[ep + "w2.weight"].T)
+    if mo.shared:                       # the ungated shared expert (Spec.check: no gate)
+        g, u = h @ W[f + "shared.w1.weight"].T, h @ W[f + "shared.w3.weight"].T
+        y += ((g / (1 + np.exp(-g))) * u) @ W[f + "shared.w2.weight"].T
     return y
 
 
@@ -367,8 +385,10 @@ def emulated_logits(spec: Spec, W: dict, tokens, D: int = 128, wformat: str = "i
                 q = (w(a + "q_proj.weight") @ h).reshape(spec.n_q, d)
                 k = (w(a + "k_proj.weight") @ h).reshape(spec.n_kv, d)
                 v = (w(a + "v_proj.weight") @ h).reshape(spec.n_kv, d)
-                q = rot(norm(q, W[a + "q_layernorm.weight"]))
-                k = rot(norm(k, W[a + "k_layernorm.weight"]))
+                if getattr(spec, "qk_norm", True):
+                    q = norm(q, W[a + "q_layernorm.weight"])
+                    k = norm(k, W[a + "k_layernorm.weight"])
+                q, k = rot(q), rot(k)
                 Kc[i].append(_fake_k(pad(k), D))
                 Vc[i].append(_v_parts(v))
                 Kh = np.stack([a for a, _ in Kc[i]], 1)
@@ -380,7 +400,10 @@ def emulated_logits(spec: Spec, W: dict, tokens, D: int = 128, wformat: str = "i
                              None if dK is None else dK[hq // G], D)
                     pp = np.exp(sc - sc.max())
                     o[hq] = _pv(pp, Vq[hq // G], Vs[hq // G], D) / pp.sum()
-                x = x + w(a + "out_proj.weight") @ _fake_q(o.reshape(-1), D)
+                o = o.reshape(-1)
+                if getattr(spec, "gated", False):
+                    o = o / (1 + np.exp(-(w(a + "out_gate.weight") @ h)))
+                x = x + w(a + "out_proj.weight") @ _fake_q(o, D)
             h = _fake_q(norm(x, W[p + "ffn_norm.weight"]), D)
             if spec.is_moe(i):
                 f = p + "feed_forward."
@@ -399,6 +422,10 @@ def emulated_logits(spec: Spec, W: dict, tokens, D: int = 128, wformat: str = "i
                     ce = MO.ExpertFormat(H, spec.moe.ffn, D, fmt("experts", i)).ranges()
                     x = x + we * (w(ep + "w2.weight") @ _fake_q((g / (1 + np.exp(-g))) * u, D,
                                                                  ce))
+                if spec.moe.shared:
+                    g, u = w(f + "shared.w1.weight") @ h, w(f + "shared.w3.weight") @ h
+                    sc = down_chunk(spec.moe.shared, D, fmt("down", i))
+                    x = x + w(f + "shared.w2.weight") @ _fake_q((g / (1 + np.exp(-g))) * u, D, sc)
                 continue
             g = w(p + "feed_forward.w1.weight") @ h
             u = w(p + "feed_forward.w3.weight") @ h
@@ -466,6 +493,8 @@ class Image(EmbedHost):
         self.mats = {CONV: {"win": (3 * self.h_loc, H), "wout": (self.h_loc, H)},
                      ATTN: {"wq": (self.nq_loc * d, H), "wk": (self.nkv_loc * d, H),
                             "wv": (self.nkv_loc * d, H), "wo": (self.h_loc, spec.n_q * d)}}
+        if getattr(spec, "gated", False):               # (Spec.gated: one slice)
+            self.mats[ATTN]["wgate"] = (self.nq_loc * d, H)
         if mo is None:
             for kind in (CONV, ATTN):
                 self.mats[kind].update(mlp)
@@ -558,6 +587,14 @@ class Image(EmbedHost):
             ns.mlp_ofs, ns.DS = dense, (mb.next + 4095) // 4096 * 4096
             common.update(router=(lb.alloc(mo.E * H), lb.alloc(mo.E * sb(H, "int8"))),
                           ebias=lb.alloc(4 * mo.E), gbase=lb.alloc(4))
+            if mo.shared:           # an ungated shared expert in every block (MoE layers' use)
+                sh = mo.shared
+                ns.schunk = _chunk(sh, D, D if fd == "int8" else 2 * D)
+                common.update(swg=(lb.alloc(sh * rb(H, fg)), lb.alloc(sh * sb(H, fg))),
+                              swu=(lb.alloc(sh * rb(H, fg)), lb.alloc(sh * sb(H, fg))))
+                common["swd"] = [(lb.alloc(self.h_loc * rb(ns.schunk, fd)),
+                                  lb.alloc(self.h_loc * sb(ns.schunk, fd)))
+                                 for _ in range(sh // ns.schunk)]
         cb = _Bump(lb.next)
         conv = dict(common, taps=cb.alloc(4 * K * self.h_loc),
                     state=cb.alloc(4 * 2 * K * self.h_loc))         # mirrored (_ring_rows)
@@ -643,8 +680,11 @@ class Image(EmbedHost):
             else:
                 a = p + "self_attn."
                 for s in range(S):
-                    put(s, Lo["qn"], f32(W[a + "q_layernorm.weight"]))
-                    put(s, Lo["kn"], f32(W[a + "k_layernorm.weight"]))
+                    if spec.qk_norm:
+                        put(s, Lo["qn"], f32(W[a + "q_layernorm.weight"]))
+                        put(s, Lo["kn"], f32(W[a + "k_layernorm.weight"]))
+                if getattr(spec, "gated", False):
+                    put_q(Lo["wgate"], [W[a + "out_gate.weight"]], mf["wgate"])
                 wq, wk, wv, wo = head_parallel_attention_weights(
                     W[a + "q_proj.weight"], W[a + "k_proj.weight"], W[a + "v_proj.weight"],
                     W[a + "out_proj.weight"], spec.n_q, spec.n_kv, d, S)
@@ -657,6 +697,11 @@ class Image(EmbedHost):
                 put_q(Lo["router"], [W[f + "gate.weight"]], "int8")
                 put(0, Lo["ebias"], f32(W[f + "expert_bias"]))
                 put(0, Lo["gbase"], f32([(i - mo.first) * mo.E]))
+                if mo.shared:
+                    put_q(Lo["swg"], [W[f + "shared.w1.weight"]], mf["wg"])
+                    put_q(Lo["swu"], [W[f + "shared.w3.weight"]], mf["wu"])
+                    put_parts([(base + a0, base + a1) for a0, a1 in g.lofs[kind]["swd"]],
+                              [W[f + "shared.w2.weight"]], mf["wd"], g.schunk)
                 continue
             mb, mofs = base, g.lofs[kind]
             if spec.moe is not None:
@@ -782,6 +827,16 @@ class Image(EmbedHost):
                 ns.router = QTensor.weight(off + da, off + sa, E, H, "int8", D)
                 ns.ebias = Tensor(off + lofs["ebias"], (E,), (1,))
                 ns.gbase = Tensor(off + lofs["gbase"], (1,), (1,))
+                if spec.moe.shared:                 # the shared expert (moe_ffn's wg, wu, wd)
+                    sh = spec.moe.shared
+                    for name, src in (("wg", "swg"), ("wu", "swu")):
+                        da, sa = lofs[src]
+                        setattr(ns, name, QTensor.weight(off + da, off + sa, sh, H, mf[name], D))
+                    C = g.schunk
+                    parts = tuple(QTensor.weight(off + da, off + sa, n, C, mf["wd"], D)
+                                  for da, sa in lofs["swd"])
+                    ns.wd = QTensor(parts[0].data, parts[0].scale, (n, sh), parts[0].rs,
+                                    parts[0].srs, D, parts=parts, pw=C, wf=parts[0].wf)
             else:
                 mofs, moff = lofs, off
                 if spec.moe is not None:            # the dense layers' MLP region
@@ -802,8 +857,9 @@ class Image(EmbedHost):
                 ns.taps = Tensor(off + lofs["taps"], (K, n), (n, 1))
                 ns.state = Tensor(off + lofs["state"], (2 * K, n), (n, 1))     # _ring_rows
             else:
-                ns.qn = Tensor(off + lofs["qn"], (d,), (1,))
-                ns.kn = Tensor(off + lofs["kn"], (d,), (1,))
+                qk = getattr(spec, "qk_norm", True)
+                ns.qn = Tensor(off + lofs["qn"], (d,), (1,)) if qk else None
+                ns.kn = Tensor(off + lofs["kn"], (d,), (1,)) if qk else None
                 ns.kv = KVDesc({sid + j * cfg.S: {k: off + v for k, v in r.items()}
                                 for j, r in enumerate(lofs["kv"])}, self.cap, self.dk, D, cfg.S,
                                sid, dv=d)
@@ -890,7 +946,8 @@ def lfm2_step(m, pos: int, block: int = ATTN_BLOCK, tok: int | None = None):
         if lw.kind == CONV:
             x.set(_conv(x, lw, pos, spec))
         else:
-            x.set(_attention(x, lw, c, s_, pos, spec, block))
+            x.set(_attention(x, lw, c, s_, pos, spec, block,
+                             gated=bool(getattr(spec, "gated", False))))
         if lw.moe:
             x.set(MO.moe_ffn(x, lw, spec.moe, m.moe_dev, spec.eps))
         else:

@@ -236,6 +236,11 @@ def engine(model, cfg, backend="isa", cap: int = 4096, pool=None, experts: int =
         if mtp:
             raise ValueError(f"{model}: Qwen3-MoE has no MTP layer")
         W = W if isinstance(W, Names) else Names(W, spec)
+    if json.loads((Path(model) / "config.json").read_text()).get("model_type") == "minicpm5_moe":
+        from opentpu.llm.minicpm5 import Names as M5Names
+        if mtp:
+            raise ValueError(f"{model}: MiniCPM5-MoE has no MTP layer here")
+        W = W if isinstance(W, M5Names) else M5Names(W, spec)
     ekw = {} if embed_host is None else {"embed_host": embed_host}   # (default: the image's)
     img = probe(spec, cfg, cap, rows=kw.get("rows", 1), wformat=wformat,
                 head_format=head_format, lookup=True, **ekw)

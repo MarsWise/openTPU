@@ -266,6 +266,11 @@ def load_weights(model_dir, mtp: bool = False) -> Weights:
             raise ValueError("Qwen3-MoE has no MTP layer")
         from .qwen3moe import load_weights as qwen3moe_weights   # (lfm2's names: qwen3moe.py)
         return qwen3moe_weights(model_dir)
+    if cfg.exists() and json.loads(cfg.read_text()).get("model_type") == "minicpm5_moe":
+        if mtp:
+            raise ValueError("MiniCPM5-MoE: no MTP layer here")
+        from .minicpm5 import load_weights as minicpm5_weights   # (lfm2's names: minicpm5.py)
+        return minicpm5_weights(model_dir)
     if cfg.exists() and isinstance(json.loads(cfg.read_text()).get("quantization"), dict):
         if mtp:
             raise ValueError("MLX 1-bit checkpoint has no MTP loader")

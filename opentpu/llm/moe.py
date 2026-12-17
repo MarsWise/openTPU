@@ -105,12 +105,27 @@ class MoESpec:
     shared: int = 0                  # a shared expert's width (Qwen: the layer's dense MLP,
                                      # times sigmoid(x . w_gate)), 0: none
     act: str = "silu"                # the experts' gate: SiLU, or "gelu_tanh" (Gemma 4)
+    shared_gate: bool = True         # the shared expert times sigmoid(x . w_gate) (Qwen); False:
+                                     # added as it is (DeepSeek-V3, MiniCPM5-MoE)
     hint: bool = False               # each layer posts its router's k best on its input as a
                                      # prefetch hint before its mixer (moe_hint; Qwen3.5)
+    groups: tuple = ()               # (n_group, topk_group): DeepSeek-V3's group-limited choice
+                                     # (sigmoid_bias only; MiniCPM5-MoE, Ling 2.0): the experts in
+                                     # n_group equal groups, a group's score the sum of its two
+                                     # best (score + bias), the topk_group best groups kept and the
+                                     # others' choice values set to 0 (Hugging Face's masked_fill),
+                                     # then the k best (limit_groups)
 
     def __post_init__(self):
         if self.rule not in ("sigmoid_bias", "softmax"):
             raise ValueError(f"MoE router rule {self.rule!r}")
+        if self.groups:
+            ng, tg = self.groups
+            if self.rule != "sigmoid_bias":
+                raise ValueError("group-limited routing is DeepSeek-V3's: sigmoid_bias only")
+            if ng < 1 or self.E % ng or not 0 < tg <= ng or self.E // ng < 2 or \
+                    tg * (self.E // ng) < self.k:
+                raise ValueError(f"MoE groups {self.groups} for {self.E} experts, k {self.k}")
         if self.act not in ACTS:
             raise ValueError(f"MoE expert activation {self.act!r}")
         if self.rule == "softmax" and not self.norm:
@@ -429,13 +444,26 @@ def route(logits: np.ndarray, bias: np.ndarray | None, mo: MoESpec):
     """The model's choice for one token's router logits [E]: (ids in the device's order, their
     weights). The k largest (ties: the first) of: LFM2, sigmoid scores + bias, the chosen
     scores renormalized (+ 1e-6, as Hugging Face) and scaled; softmax (Qwen), the logits, the
-    chosen ones' softmax (Hugging Face's softmax over all, renormalized over the k)."""
+    chosen ones' softmax (Hugging Face's softmax over all, renormalized over the k). With
+    MoESpec.groups, the k from the topk_group best groups (DeepSeek-V3)."""
     lg = np.asarray(logits, np.float64)
     if mo.rule == "softmax":
         s, sel = lg, lg.copy()
     else:
         s = 1.0 / (1.0 + np.exp(-lg))
-        sel = s + bias
+        sel = s + (0.0 if bias is None else bias)
+    if mo.groups:                       # DeepSeek-V3 (MoESpec.groups)
+        ng, tg = mo.groups
+        g = sel.reshape(ng, -1)
+        gs = np.sort(g, axis=1)[:, -2:].sum(1)
+        keep = []
+        for _ in range(tg):
+            i = int(np.argmax(gs))
+            keep.append(i)
+            gs[i] = -np.inf
+        mask = np.zeros(ng)
+        mask[keep] = 1.0
+        sel = (g * mask[:, None]).reshape(-1)
     ids = []
     for _ in range(mo.k):
         i = int(np.argmax(sel))
@@ -451,6 +479,42 @@ def route(logits: np.ndarray, bias: np.ndarray | None, mo: MoESpec):
 
 
 # ---------------------------------------------------------------------------- the device
+def limit_groups(sel, mo: MoESpec, r) -> None:
+    """MoESpec.groups on the device: sel [E] (score + bias) with the groups outside the
+    topk_group best set to 0 (route's). A group's score is its best plus its second best
+    (ARGMAX, knock-out, ARGMAX on a copy); the topk_group best groups (ARGMAX, knock-out) set
+    their entries of a 0 / 1 mask; sel times its group's mask entry. r: a scratch register
+    (the caller's, free here)."""
+    if not mo.groups:
+        return
+    b = current()
+    ng, tg = mo.groups
+    E = mo.E
+    G = E // ng
+    cp, gs, gm, pr = ol.empty((E,)), ol.empty((ng,)), ol.full((ng,), 0.0), ol.empty((2,))
+    cp.set(sel)
+    for g in range(ng):
+        a = cp.base + g * G
+        b.emit(I.argmax(pr.base, a, 1, G, comment=f"moe: group {g} best"))
+        b.emit(I.rld(r, pr.base + 1, bound=(0, G - 1), comment="its index"))
+        gs[g:g + 1].set(pr[0:1])
+        b.emit(I.vop(I.V_FILL, a, 0, 0, 1, 1, 0, 0, 0, I.B_SCALAR, NEG, ra=r,
+                     comment="knock out"))
+        b.emit(I.argmax(pr.base, a, 1, G, comment=f"moe: group {g} second"))
+        gs[g:g + 1].set(gs[g:g + 1] + pr[0:1])
+    del cp
+    for _ in range(tg):
+        b.emit(I.argmax(pr.base, gs.base, 1, ng, comment="moe: best group"))
+        b.emit(I.rld(r, pr.base + 1, bound=(0, ng - 1), comment="its index"))
+        b.emit(I.vop(I.V_FILL, gm.base, 0, 0, 1, 1, 0, 0, 0, I.B_SCALAR, 1.0, ra=r,
+                     comment="keep the group"))
+        b.emit(I.vop(I.V_FILL, gs.base, 0, 0, 1, 1, 0, 0, 0, I.B_SCALAR, NEG, ra=r,
+                     comment="knock out"))
+    for g in range(ng):
+        sel[g * G:(g + 1) * G].set(sel[g * G:(g + 1) * G] * gm[g:g + 1])
+    del gs, gm, pr
+
+
 def moe_hint(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float) -> None:
     """Path (a)'s prefetch hint (docs/offload.md section 12), before the layer's mixer: its
     router on the layer's input x through moe_ffn's norm, the k best by the model's rule (no
@@ -471,6 +535,7 @@ def moe_hint(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float) -> None:
         sel.set(sigmoid(lg[0, 0:E]) + ol.load(lw.ebias))
     del lg
     r = b.scratch()
+    limit_groups(sel, mo, r)
     lp = b.begin_loop(k)                # the k best, as the route picks them
     b.emit(I.argmax(pr.base, sel.base, 1, E, comment="hint: best"))
     b.emit(I.rld(r, pr.base + 1, bound=(0, E - 1), comment="its index"))
@@ -514,6 +579,7 @@ def moe_hint_rows(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float) -> None:
             sel.set(lg[q, 0:E])
         else:
             sel.set(sigmoid(lg[q, 0:E]) + ol.load(lw.ebias))
+            limit_groups(sel, mo, r)
         lp = b.begin_loop(k)
         b.emit(I.argmax(pr.base, sel.base, 1, E, comment="hint: best"))
         b.emit(I.rld(r, pr.base + 1, bound=(0, E - 1), comment="its index"))
@@ -601,7 +667,7 @@ def moe_ffn(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, beside=None,
     else:
         sc.set(sigmoid(lg[0, 0:E]))
         sel.set(sc + ol.load(lw.ebias))
-    gate = sigmoid(lg[0, E:E + 1]) if mo.shared else None
+    gate = sigmoid(lg[0, E:E + 1]) if mo.shared and mo.shared_gate else None
     # One register in all (the resident decode's arguments and the layer loops hold the
     # rest): r holds one value at a time (an index, the seq bits, an offset, a count, a slot
     # address, a row). The k experts' values are the columns of pe, a [5, k] tile that every
@@ -623,6 +689,7 @@ def moe_ffn(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, beside=None,
         pe[a:e, :].set(tmp[a:e, :])
 
     r = b.scratch()
+    limit_groups(sel, mo, r)
     # the k best: ARGMAX, knock-out; in the router's order, the new one to column k - 1
     lp = b.begin_loop(k)
     b.emit(I.argmax(pr.base, sel.base, 1, E, comment="moe: best"))
@@ -663,7 +730,9 @@ def moe_ffn(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, beside=None,
     if mo.shared or beside is not None:                 # while the host streams: the work
         b.unscratch(r)                                  # that needs no routed expert
         if mo.shared:                                   # (the shared expert, added last)
-            sh = swiglu_down(xs, lw.wg, lw.wu, lw.wd) * gate[:, None]
+            sh = swiglu_down(xs, lw.wg, lw.wu, lw.wd)
+            if gate is not None:
+                sh = sh * gate[:, None]
             del gate
         if beside is not None:
             beside()
@@ -749,6 +818,7 @@ def moe_ffn_rows(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, beside=No
         else:
             sc.set(sigmoid(lg[q, 0:E]))
             sel.set(sc + ol.load(lw.ebias))
+            limit_groups(sel, mo, r)
         wt = wts[q, :]
         lp = b.begin_loop(k)
         b.emit(I.argmax(pr.base, sel.base, 1, E, comment="moe: best"))
@@ -820,12 +890,15 @@ def moe_ffn_rows(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, beside=No
     if mo.shared or beside is not None:                 # while the host streams: the work
         b.unscratch(r)                                  # that needs no routed expert
         if mo.shared:                                   # (the shared expert, added last)
-            g = ol.empty((R,))
-            g.column().set(lg[:, E:E + 1])
-            gate = sigmoid(g)
-            del g
-            sh = swiglu_down(xs, lw.wg, lw.wu, lw.wd) * gate[:, None]
-            del gate, lg
+            sh = swiglu_down(xs, lw.wg, lw.wu, lw.wd)
+            if mo.shared_gate:
+                g = ol.empty((R,))
+                g.column().set(lg[:, E:E + 1])
+                gate = sigmoid(g)
+                del g
+                sh = sh * gate[:, None]
+                del gate
+            del lg
         if beside is not None:
             beside()
         r = b.scratch()
@@ -974,6 +1047,7 @@ def moe_prologue_rows(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, row,
         else:
             sc.set(sigmoid(lg[q, 0:E]))
             sel.set(sc + ol.load(lw.ebias))
+            limit_groups(sel, mo, r)
         wt = wts[q, :]
         lp = b.begin_loop(k)
         b.emit(I.argmax(pr.base, sel.base, 1, E, comment="moe: best"))
@@ -1030,17 +1104,20 @@ def moe_prologue_rows(x, lw, mo: MoESpec, dev: SimpleNamespace, eps: float, row,
 
     post()
     if mo.shared:
-        gs = ol.empty((R,))
-        gs.column().set(lg[:, E:E + 1])
-        gate = sigmoid(gs)
-        del gs
+        gate = None
+        if mo.shared_gate:
+            gs = ol.empty((R,))
+            gs.column().set(lg[:, E:E + 1])
+            gate = sigmoid(gs)
+            del gs
         if G < R:
             del xs
         for r0 in range(0, R, G):                       # each row's SH
             n = min(G, R - r0)
             xg = xs if G == R else normed(r0, n)
-            sh = swiglu_down(xg, lw.wg, lw.wu, lw.wd, each=post if lines else None) * \
-                (gate if G == R else gate[r0:r0 + n])[:, None]
+            sh = swiglu_down(xg, lw.wg, lw.wu, lw.wd, each=post if lines else None)
+            if gate is not None:
+                sh = sh * (gate if G == R else gate[r0:r0 + n])[:, None]
             del xg
             for q in range(n):
                 ol.store(Tensor(em_row(dev, row, r0 + q) + 4 * H * (k + 1), (1, H), (H, 1)),
