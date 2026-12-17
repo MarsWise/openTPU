@@ -223,3 +223,43 @@ def test_ternary_bonsai_t2_tiny_qwen3_on_isa(tmp_path):
     cos = (dev * ref).sum(1) / np.linalg.norm(dev, axis=1) / np.linalg.norm(ref, axis=1)
     assert cos.min() > 0.99, cos
     assert [int(r.argmax()) for r in dev] == [int(r.argmax()) for r in ref]
+
+
+def test_tgsc_takes_the_grq_layout_where_the_card_has_it(monkeypatch):
+    """TGSC matrices (no Hadamard signs) in TMM GRQ's block-major planes (qwen3.tgsc_grq) where
+    Config.TGRQ and the shape allow (N and K / 128 multiples of 4): the same logits as the
+    row-major serial GSC path (OTPU_GRQ=0) and as the fp32 reference of the dense values."""
+    from opentpu.isasim import lean_config
+    from opentpu.llm import qwen3 as Q3
+    rng = np.random.default_rng(5)
+    H, F, V = 512, 1024, 128
+    spec = Q3.Spec(hidden=H, layers=2, n_q=4, n_kv=2, head_dim=128, ffn=F, vocab=V, qk_norm=True,
+                   tied=True)
+
+    def tern(n, k, s):
+        t = rng.integers(-1, 2, (n, k)).astype(np.float32)
+        g = rng.uniform(0.5, 1.5, (n, k // 128)).astype(np.float32) * s
+        return (t.reshape(n, -1, 128) * g[..., None]).reshape(n, k)
+    W = {"model.embed_tokens.weight": tern(V, H, 0.05), "model.norm.weight": np.ones(H, np.float32)}
+    for i in range(2):
+        p = f"model.layers.{i}."
+        for n, a, b in [("self_attn.q_proj", 512, H), ("self_attn.k_proj", 256, H),
+                        ("self_attn.v_proj", 256, H), ("self_attn.o_proj", H, 512),
+                        ("mlp.gate_proj", F, H), ("mlp.up_proj", F, H), ("mlp.down_proj", H, F)]:
+            W[p + n + ".weight"] = tern(a, b, 0.04)
+        for n, size in [("input_layernorm", H), ("post_attention_layernorm", H),
+                        ("self_attn.q_norm", 128), ("self_attn.k_norm", 128)]:
+            W[p + n + ".weight"] = (1 + 0.1 * rng.standard_normal(size)).astype(np.float32)
+    ids = [3, 17, 42, 99, 5, 7]
+    ref = Q3.reference_logits(spec, W, ids)
+    out = {}
+    for grq in ("1", "0"):
+        monkeypatch.setenv("OTPU_GRQ", grq)
+        eng = Q3.Engine(spec, W, cfg=lean_config(DRAM_BYTES=1 << 28), cap=128, resident=True,
+                        rows=1, wformat="tgsc")
+        lw = eng.image.descriptors(0).layer(0)
+        assert lw.wq.grq == (grq == "1") and lw.wg.grq == (grq == "1")
+        out[grq] = np.stack([np.asarray(eng.step(t)).reshape(-1) for t in ids])
+    np.testing.assert_allclose(out["1"], out["0"], rtol=1e-4, atol=1e-4 * np.abs(out["0"]).max())
+    cos = (out["1"] * ref).sum(1) / np.linalg.norm(out["1"], axis=1) / np.linalg.norm(ref, axis=1)
+    assert cos.min() > 0.99

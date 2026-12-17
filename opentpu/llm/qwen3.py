@@ -645,6 +645,16 @@ def gathered_rows(rows, D: int) -> np.ndarray:
     return GA.gathered(rows, "int8", D)
 
 
+def tgsc_grq(cfg, fmt: str, n: int, k: int) -> bool:
+    """A TGSC matrix (ternary groups, no Hadamard signs: Ternary Bonsai, Maple) in TMM GRQ's
+    block-major layout (Config.TGRQ: every packed chunk streamed once; GRQ QUAD where the card
+    has it) -- qwen35.gsc_grq's for TGSC; the same bytes in other places. OTPU_GRQ=0 keeps the
+    row-major serial GSC path."""
+    import os
+    return (fmt == Q.TGSC and bool(getattr(cfg, "TGRQ", False))
+            and os.environ.get("OTPU_GRQ", "1") != "0" and Q.gsc_grq_ok(n, k, cfg.D))
+
+
 def _tok_arg(image, tok) -> dict:
     """The kernel argument of a compile-time token (none without one: the program is the
     host-input one)."""
@@ -1165,6 +1175,12 @@ class Image(EmbedHost):
 
         def put_q(addr_pair, parts, fmt):
             for s, p in enumerate(parts):
+                if addr_pair is not self.head and tgsc_grq(cfg, fmt, *p.shape):
+                    # (TMM GRQ's planes, tgsc_grq; the head keeps its row-major rows)
+                    q, sc = Q.pack_ternary_gsc_grq(np.asarray(p, np.float32), D)
+                    put(s, addr_pair[0], q)
+                    put(s, addr_pair[1], sc)
+                    continue
                 qb.submit(p, fmt, D, lambda q, sc, s=s: (put(s, addr_pair[0], q),
                                                          put(s, addr_pair[1], sc)))
 
@@ -1172,6 +1188,11 @@ class Image(EmbedHost):
             """Each slice's rows quantized whole and stored in column parts of C (compiler
             QTensor parts: each part's scale rows the rows' Sw and its blocks' offsets)."""
             for s, p in enumerate(parts):
+                if len(addrs) == 1 and tgsc_grq(cfg, fmt, *p.shape):
+                    q, sc = Q.pack_ternary_gsc_grq(np.asarray(p, np.float32), D)
+                    put(s, addrs[0][0], q)
+                    put(s, addrs[0][1], sc)
+                    continue
                 qb.submit(p, fmt, D, lambda q, sc, s=s: [
                     (put(s, a0, pq), put(s, a1, ps))
                     for (a0, a1), (pq, ps) in zip(addrs, Q.column_parts(q, sc, fmt, p.shape[1],
@@ -1320,10 +1341,13 @@ class Image(EmbedHost):
             for name, (n, k) in self.mats.items():
                 da, sa = lofs[name]
                 fm = mf[name]
-                setattr(ns, name, QTensor.weight(off + da, off + sa, n, k, fm, D))
+                setattr(ns, name, QTensor.weight(off + da, off + sa, n, k, fm, D,
+                                                 grq=tgsc_grq(cfg, fm, n, k)))
             fm = mf["wd"]
             C, n = self.dchunks[fm], self.h_loc
-            parts = tuple(QTensor.weight(off + da, off + sa, n, C, fm, D)
+            one = len(lofs["wd"]) == 1
+            parts = tuple(QTensor.weight(off + da, off + sa, n, C, fm, D,
+                                         grq=one and tgsc_grq(cfg, fm, n, C))
                           for da, sa in lofs["wd"])
             ns.wd = QTensor(parts[0].data, parts[0].scale, (n, spec.ffn), parts[0].rs,
                             parts[0].srs, D, parts=parts, pw=C, wf=parts[0].wf)
