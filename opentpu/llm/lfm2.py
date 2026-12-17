@@ -93,6 +93,9 @@ class Spec:
     mix: str = ""           # the recommended mix (wformat "mix": formats.named, MIXES)
     qk_norm: bool = True    # per-head RMSNorm of q and k (q_layernorm, k_layernorm); False:
                             # none (MiniCPM5-MoE)
+    rotary: int = 0         # RoPE on the first `rotary` dimensions of each head, their own
+                            # frequencies (Hugging Face's partial_rotary_factor: Ling 2.0);
+                            # 0: the whole head
     gated: bool = False     # the attention's output times sigmoid(out_gate x), elementwise
                             # (self_attn.out_gate.weight [n_q d, H]: MiniCPM5-MoE's q_proj
                             # gate half; one slice)
@@ -114,7 +117,7 @@ class Spec:
 
     @property
     def rope_dim(self) -> int:
-        return self.head_dim
+        return self.rotary or self.head_dim
 
     @staticmethod
     def from_hf(model_dir) -> "Spec":
@@ -250,9 +253,11 @@ def reference_logits(spec: Spec, W: dict, tokens) -> np.ndarray:
     cos = np.stack([c for c, _ in cs])[:, None, :]
     sin = np.stack([s for _, s in cs])[:, None, :]
 
-    def rot(v):
-        v1, v2 = v[..., :d // 2], v[..., d // 2:]
-        return np.concatenate([v1 * cos - v2 * sin, v2 * cos + v1 * sin], axis=-1)
+    rd = spec.rope_dim
+
+    def rot(v):                         # (the first rd dimensions; the others pass)
+        v1, v2 = v[..., :rd // 2], v[..., rd // 2:rd]
+        return np.concatenate([v1 * cos - v2 * sin, v2 * cos + v1 * sin, v[..., rd:]], axis=-1)
 
     mask = np.triu(np.full((T, T), -np.inf, np.float32), 1)
     for i, kind in enumerate(spec.kinds):
@@ -366,9 +371,9 @@ def emulated_logits(spec: Spec, W: dict, tokens, D: int = 128, wformat: str = "i
             x = gathered_rows(x, D)[0].astype(np.float64)
         c, s = rope_tables(spec, pos)
 
-        def rot(v):
-            v1, v2 = v[..., :d // 2], v[..., d // 2:]
-            return np.concatenate([v1 * c - v2 * s, v2 * c + v1 * s], -1)
+        def rot(v, rd=spec.rope_dim):
+            v1, v2 = v[..., :rd // 2], v[..., rd // 2:rd]
+            return np.concatenate([v1 * c - v2 * s, v2 * c + v1 * s, v[..., rd:]], -1)
 
         for i, kind in enumerate(spec.kinds):
             p = f"model.layers.{i}."
@@ -874,12 +879,12 @@ class Image(EmbedHost):
                                   ids=L.layers * L.E)
         return SimpleNamespace(
             spec=spec, layer=layer, plan=self.plan, moe_dev=dev, stack=self.stack,
-            x=_tdesc(self.io["x"], (1, H)), cos=_tdesc(self.io["cos"], (d // 2,)),
-            sin=_tdesc(self.io["sin"], (d // 2,)), g_final=_tdesc(self.io["gf"], (H,)),
+            x=_tdesc(self.io["x"], (1, H)), cos=_tdesc(self.io["cos"], (spec.rope_dim // 2,)),
+            sin=_tdesc(self.io["sin"], (spec.rope_dim // 2,)), g_final=_tdesc(self.io["gf"], (H,)),
             logits=_tdesc(self.io["logits"], (1, spec.vocab)),
             xr=_tdesc(self.io["x"], (self.rows, H)),
-            cosr=_tdesc(self.io["cos"], (self.rows, d // 2)),
-            sinr=_tdesc(self.io["sin"], (self.rows, d // 2)),
+            cosr=_tdesc(self.io["cos"], (self.rows, spec.rope_dim // 2)),
+            sinr=_tdesc(self.io["sin"], (self.rows, spec.rope_dim // 2)),
             logitsr=_tdesc(self.io["logits"], (self.rows, spec.vocab)),
             oscr=_tdesc(self.io["o"], (self.cfg.act_rows, self.nq_loc * d)) if "o" in self.io
             else None,

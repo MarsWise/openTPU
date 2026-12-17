@@ -53,6 +53,9 @@ def load_spec(path):
     elif t == "qwen3_moe":              # (lfm2's Spec, attention layers only: llm/qwen3moe.py)
         from .qwen3moe import spec_from_hf as qwen3moe_spec
         return qwen3moe_spec(path)
+    elif t == "bailing_moe":            # (lfm2's Spec, Ling 2.0: llm/ling.py)
+        from .ling import spec_from_hf as ling_spec
+        return ling_spec(path)
     elif t == "minicpm5_moe":           # (lfm2's Spec, gated attention: llm/minicpm5.py)
         from .minicpm5 import spec_from_hf as minicpm5_spec
         return minicpm5_spec(path)

@@ -83,6 +83,10 @@ def weights(a):
         from opentpu.llm import load_spec
         from opentpu.llm.qwen3moe import Names      # (lfm2's Spec reads lfm2's names)
         W = Names(W, load_spec(a.model))
+    if json.loads((Path(a.model) / "config.json").read_text()).get("model_type") == "bailing_moe":
+        from opentpu.llm import load_spec
+        from opentpu.llm.ling import Names as LingNames
+        W = LingNames(W, load_spec(a.model))
     if json.loads((Path(a.model) / "config.json").read_text()).get("model_type") == "minicpm5_moe":
         from opentpu.llm import load_spec
         from opentpu.llm.minicpm5 import Names as M5Names

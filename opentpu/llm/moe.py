@@ -115,6 +115,8 @@ class MoESpec:
                                      # best (score + bias), the topk_group best groups kept and the
                                      # others' choice values set to 0 (Hugging Face's masked_fill),
                                      # then the k best (limit_groups)
+    group_fill: float = 0.0          # the value of the experts outside the kept groups: 0 (Hugging
+                                     # Face's DeepSeek-V3, MiniCPM5), or -inf (Ling 2.0's)
 
     def __post_init__(self):
         if self.rule not in ("sigmoid_bias", "softmax"):
@@ -461,9 +463,9 @@ def route(logits: np.ndarray, bias: np.ndarray | None, mo: MoESpec):
             i = int(np.argmax(gs))
             keep.append(i)
             gs[i] = -np.inf
-        mask = np.zeros(ng)
-        mask[keep] = 1.0
-        sel = (g * mask[:, None]).reshape(-1)
+        out = np.full_like(g, -np.inf if mo.group_fill < 0 else mo.group_fill)
+        out[keep] = g[keep]
+        sel = out.reshape(-1)
     ids = []
     for _ in range(mo.k):
         i = int(np.argmax(sel))
@@ -510,8 +512,10 @@ def limit_groups(sel, mo: MoESpec, r) -> None:
                      comment="keep the group"))
         b.emit(I.vop(I.V_FILL, gs.base, 0, 0, 1, 1, 0, 0, 0, I.B_SCALAR, NEG, ra=r,
                      comment="knock out"))
+    fill = NEG if mo.group_fill < 0 else float(mo.group_fill)
     for g in range(ng):
-        sel[g * G:(g + 1) * G].set(sel[g * G:(g + 1) * G] * gm[g:g + 1])
+        v = sel[g * G:(g + 1) * G]
+        v.set(v * gm[g:g + 1] + (1.0 - gm[g:g + 1]) * fill)
     del gs, gm, pr
 
 
