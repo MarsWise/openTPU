@@ -1,0 +1,140 @@
+"""Whisper (openai/whisper-large-v3-turbo: 32 encoder layers, 4 decoder layers, 1280 wide) on the device through
+torchdev: speech in, its transcript out, the encoder and the decoder's every step on the device.
+
+  python tools/whisper_card.py MODEL_DIR --audio speech.wav [--backend isa|board] [--new 64]
+
+Where the work runs:
+  host    the WAV read and its resampling to 16 kHz, the log-mel features (WhisperFeatureExtractor, numpy:
+          an STFT and a mel filter bank), the tokenizer, the greedy loop's bookkeeping (transformers' generate)
+  device  the two Conv1d + GELU of the encoder stem, the encoder's 32 layers (LayerNorm, attention, GELU MLP),
+          the decoder's embeddings, self- and cross-attention, MLPs and LM head at every step (torchdev:
+          nn.Linear / Conv1d / Embedding / LayerNorm / activations / attention as device kernels)
+Checks against transformers' native WhisperForConditionalGeneration in fp32 on the host (the same checkpoint):
+the encoder output's cosine, the transcript's tokens (how many agree from the start), and ECC unchanged
+(else NOT TRUSTED). Evidence: ISA SIMULATED (--backend isa) or PHYSICAL FPGA VERIFIED (board)."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import sys
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def read_wav(path, rate: int = 16000) -> np.ndarray:
+    """A PCM WAV (8 / 16 / 32-bit, any channels) as float32 mono at `rate` (linear resampling)."""
+    with wave.open(str(path)) as w:
+        n, ch, sw, sr = w.getnframes(), w.getnchannels(), w.getsampwidth(), w.getframerate()
+        raw = w.readframes(n)
+    dt = {1: np.uint8, 2: np.int16, 4: np.int32}[sw]
+    a = np.frombuffer(raw, dt).astype(np.float32)
+    a = (a - 128) / 128 if sw == 1 else a / float(np.iinfo(dt).max)
+    a = a.reshape(-1, ch).mean(1)
+    if sr != rate:
+        t = np.arange(int(len(a) * rate / sr)) * (sr / rate)
+        a = np.interp(t, np.arange(len(a)), a).astype(np.float32)
+    return a
+
+
+def cosine(a, b) -> float:
+    a, b = np.asarray(a, np.float64).ravel(), np.asarray(b, np.float64).ravel()
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("model")
+    ap.add_argument("--audio", required=True)
+    ap.add_argument("--backend", default="board", choices=("isa", "board"))
+    ap.add_argument("--new", type=int, default=64, help="the transcript's tokens at most")
+    ap.add_argument("--language", default="en")
+    ap.add_argument("--dev", default="/dev/xdma0")
+    from opentpu import strict as ST
+    ST.add_args(ap)
+    a = ap.parse_args(argv)
+    PL = ST.Placement.from_args("whisper_card", a)
+    import torch
+    from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration, WhisperTokenizer
+    from opentpu import torchdev as TD
+    from vit_card import placement_from
+    fails = 0
+
+    def check(ok, what, detail=""):
+        nonlocal fails
+        print(f"CHECK {'PASS' if ok else 'FAIL'}: {what}" + (f" ({detail})" if detail else ""), flush=True)
+        fails += 0 if ok else 1
+
+    PL.host("WAV read, resampling to 16 kHz, log-mel features (WhisperFeatureExtractor)", "preprocess",
+            "input preparation before the encoder")
+    PL.host("tokenizer; the greedy loop's bookkeeping (transformers generate)", "text")
+    PL.host("fp32 reference model (a check)", "check", "not part of the run")
+    fe = WhisperFeatureExtractor.from_pretrained(a.model)
+    tok = WhisperTokenizer.from_pretrained(a.model)
+    audio = read_wav(a.audio)
+    feat = fe(audio, sampling_rate=16000, return_tensors="pt").input_features.float()
+    print(f"audio {len(audio) / 16000:.2f} s -> features {tuple(feat.shape)}", flush=True)
+    m = WhisperForConditionalGeneration.from_pretrained(a.model, torch_dtype=torch.float32).eval()
+    gen = dict(max_new_tokens=a.new, do_sample=False, num_beams=1, language=a.language, task="transcribe")
+    t0 = time.time()
+    with torch.no_grad():
+        enc_ref = m.model.encoder(feat).last_hidden_state.clone()
+        ids_ref = m.generate(feat, **gen)[0].tolist()
+    print(f"reference (fp32, host) {time.time() - t0:.1f} s: {tok.decode(ids_ref, skip_special_tokens=True)!r}",
+          flush=True)
+    board = ecc0 = None
+    if a.backend == "isa":
+        from opentpu.isasim import lean_config
+        runner = TD.Runner("isa", cfg=lean_config(DRAM_BYTES=1 << 30))
+    else:
+        from opentpu.host import memcal
+        from opentpu.host.board import Board, XdmaTransport, device_config
+        board = Board(XdmaTransport(a.dev), check=False)
+        info = board.info()
+        ecc0 = memcal.ecc(board.t)
+        print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
+        runner = TD.Runner("board", cfg=device_config(info), board=board)
+    cov = TD.Coverage()
+    moved = TD.to_device(m, runner, cov, rows=True, embeds=True)
+    TD.hf_attention(m, TD.DeviceAttention(runner, cov, 1, 1))
+    print(f"{moved} modules on the device", flush=True)
+    with contextlib.ExitStack() as st, torch.no_grad():
+        st.enter_context(TD.host_counter(cov))
+        st.enter_context(TD.device_ops(runner, cov, min_elems=1))
+        t0 = time.time()
+        enc = m.model.encoder(feat).last_hidden_state
+        t_enc = time.time() - t0
+        t0 = time.time()
+        ids = m.generate(feat, **gen)[0].tolist()
+        t_gen = time.time() - t0
+    c = cosine(enc, enc_ref)
+    check(c > 0.98, "encoder output on the device close to fp32", f"cos {c:.5f}; {t_enc:.1f} s")
+    text, text_ref = tok.decode(ids, skip_special_tokens=True), tok.decode(ids_ref, skip_special_tokens=True)
+    agree = next((i for i, (x, y) in enumerate(zip(ids, ids_ref)) if x != y), min(len(ids), len(ids_ref)))
+    print(f"transcript (device): {text!r}\ntranscript (fp32):   {text_ref!r}", flush=True)
+    check(ids == ids_ref or agree >= min(len(ids_ref), 12),
+          "the transcript's tokens agree with the fp32 model's (all, or the first 12 at least)",
+          f"{agree} of {len(ids_ref)} agree; generate {t_gen:.1f} s")
+    print(cov.report(), flush=True)
+    placement_from(cov, PL)
+    if board is not None:
+        from opentpu.host import memcal
+        e1 = memcal.ecc(board.t)
+        PL.ecc = e1
+        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+    print(PL.report(), flush=True)
+    ST.audit_print(PL, f"Whisper {Path(a.model).name} (speech -> transcript)", cycles=runner.cycles,
+                   reference="transformers native WhisperForConditionalGeneration, fp32")
+    print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    from opentpu import strict as _ST
+    sys.exit(_ST.guard(main))

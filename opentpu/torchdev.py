@@ -736,6 +736,13 @@ class DeviceAttention:
         Lk = key.shape[2]
         if attention_mask is None:
             m = torch.ones(B, Lq, Lk, dtype=torch.bool)
+            causal = kwargs.get("is_causal")
+            if causal is None:
+                causal = getattr(module, "is_causal", False)
+            if causal and Lq > 1:           # (transformers leaves the causal mask out where its own
+                #                             kernels take is_causal: Whisper's decoder; query row i
+                #                             sees the keys up to Lk - Lq + i)
+                m = m & (torch.arange(Lk)[None, :] <= torch.arange(Lq)[:, None] + (Lk - Lq))
         else:
             am = attention_mask[:, 0] if attention_mask.dim() == 4 else attention_mask
             m = am if am.dtype == torch.bool else (am == 0)
@@ -1194,7 +1201,9 @@ def to_device(model, runner: Runner, cov: Coverage, select=None, wsplit: bool = 
             else:
                 m.forward = DeviceConv2d(m, runner, cov, name, wsplit)
             n += 1
-        elif embeds and isinstance(m, nn.Embedding) and m.num_embeddings <= DeviceEmbedding.MAX_VOCAB:
+        elif embeds and isinstance(m, nn.Embedding) and m.num_embeddings <= DeviceEmbedding.MAX_VOCAB \
+                and type(m).forward is nn.Embedding.forward:    # (not a subclass with its own forward:
+            #                                                      Whisper's positional embedding takes cache_length)
             m.forward = DeviceEmbedding(m, runner, cov, name, wsplit)
             n += 1
         elif convs and isinstance(m, nn.Conv1d) and m.groups > 1:
