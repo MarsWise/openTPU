@@ -53,6 +53,9 @@ def load_spec(path):
     elif t == "qwen3_moe":              # (lfm2's Spec, attention layers only: llm/qwen3moe.py)
         from .qwen3moe import spec_from_hf as qwen3moe_spec
         return qwen3moe_spec(path)
+    elif t == "nanbeige":               # (Ouro's looped stack without its second norms)
+        from .ouro_dev import Spec as OuroSpec
+        return OuroSpec.from_nanbeige(path)
     elif t == "bailing_moe":            # (lfm2's Spec, Ling 2.0: llm/ling.py)
         from .ling import spec_from_hf as ling_spec
         return ling_spec(path)

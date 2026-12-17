@@ -39,6 +39,8 @@ from .qwen3 import (ATTN_BLOCK, _attention, _inputs, _layers, _lm_head, _mlp, _t
 @dataclass(frozen=True)
 class Spec(Q3.Spec):
     steps: int = 4                  # total_ut_steps: the layer stack's passes
+    sandwich: bool = True           # the second norms of each layer (Ouro); False: plain
+                                    # Llama layers (Nanbeige 4.3's num_loops, from_nanbeige)
 
     @staticmethod
     def from_hf(model_dir, steps: int | None = None) -> "Spec":
@@ -57,6 +59,28 @@ class Spec(Q3.Spec):
                     bos=c.get("bos_token_id", 1), eos=(c.get("eos_token_id", 2),),
                     qk_norm=False, steps=int(c.get("total_ut_steps", 4) if steps is None
                                              else steps))
+
+    @staticmethod
+    def from_nanbeige(model_dir) -> "Spec":
+        """Nanbeige 4.3 (model_type "nanbeige", modeling_nanbeige.py read, not executed): Llama
+        layers (input / post-attention RMSNorm, no q / k norm, full RoPE) run num_loops times,
+        each loop its own KV cache (cache index loop * L + layer), model.norm after every loop
+        (skip_loop_final_norm false) -- Ouro's stack without its second norms."""
+        c = json.loads((Path(model_dir) / "config.json").read_text())
+        if c.get("model_type") != "nanbeige" or c.get("hidden_act", "silu") != "silu":
+            raise ValueError("expected a Nanbeige SiLU checkpoint")
+        if c.get("skip_loop_final_norm") or c.get("attention_bias") or c.get("rope_scaling") \
+                or c.get("loop_loss_weights"):
+            raise ValueError("Nanbeige: the final norm after every loop, no biases, plain RoPE "
+                             "and num_loops only")
+        eos = c.get("eos_token_id", 2)
+        return Spec(hidden=c["hidden_size"], layers=int(c["num_hidden_layers"]),
+                    n_q=c["num_attention_heads"], n_kv=c["num_key_value_heads"],
+                    head_dim=c.get("head_dim") or c["hidden_size"] // c["num_attention_heads"],
+                    ffn=c["intermediate_size"], vocab=c["vocab_size"], eps=c["rms_norm_eps"],
+                    theta=float(c.get("rope_theta", 1e4)), tied=bool(c.get("tie_word_embeddings")),
+                    bos=c.get("bos_token_id", 1), eos=tuple(eos) if isinstance(eos, list) else (eos,),
+                    qk_norm=False, steps=int(c.get("num_loops", 1)), sandwich=False)
 
     def image(self, cfg, cap: int, batch: int = 1, rows: int = 1, wformat: str = "int8",
               head_format=None, lookup: bool = False, embed_host=None, formats=None,
@@ -97,12 +121,12 @@ def reference_logits(spec: Spec, W, tokens) -> np.ndarray:
                 s = np.exp(s - s.max(axis=1, keepdims=True))
                 o[:, hq] = (s / s.sum(axis=1, keepdims=True)) @ v[:, hq // G]
             a = o.reshape(T, -1) @ W[p + "self_attn.o_proj.weight"].T
-            x = x + norm(a, W[p + "input_layernorm_2.weight"])
+            x = x + (norm(a, W[p + "input_layernorm_2.weight"]) if spec.sandwich else a)
             h = norm(x, W[p + "post_attention_layernorm.weight"])
             g = h @ W[p + "mlp.gate_proj.weight"].T
             u = h @ W[p + "mlp.up_proj.weight"].T
             y = ((g / (1 + np.exp(-g))) * u) @ W[p + "mlp.down_proj.weight"].T
-            x = x + norm(y, W[p + "post_attention_layernorm_2.weight"])
+            x = x + (norm(y, W[p + "post_attention_layernorm_2.weight"]) if spec.sandwich else y)
         x = norm(x, W["model.norm.weight"])
     head = W["model.embed_tokens.weight"] if spec.tied else W["lm_head.weight"]
     return x @ np.asarray(head, np.float32).T
@@ -140,6 +164,8 @@ class Image(Q3.Image):
     def build(self, W) -> list:
         imgs = super().build(W)
         H = self.spec.hidden
+        if not self.spec.sandwich:
+            return imgs
         for i in range(self.spec.layers):
             p = f"model.layers.{i}."
             t = np.concatenate([np.asarray(W[p + "input_layernorm_2.weight"], np.float32),
@@ -163,8 +189,9 @@ class Image(Q3.Image):
             lw = base_layer(li, it)
             idx = Affine.of(li) + (0 if it is None else Affine.of(it) * ulen[li])
             g = Affine(self.norms2) + idx * (8 * H)
-            lw.g_in2 = Tensor(g, (H,), (1,))
-            lw.g_post2 = Tensor(g + 4 * H, (H,), (1,))
+            sw = spec.sandwich
+            lw.g_in2 = Tensor(g, (H,), (1,)) if sw else None
+            lw.g_post2 = Tensor(g + 4 * H, (H,), (1,)) if sw else None
             if ut:
                 off = Affine(self.kv_areas[ut] - self.kv_lo) + idx * self.kv_span
                 lw.kvs = [KVDesc({sid + j * cfg.S: {k: off + v for k, v in r.items()}
