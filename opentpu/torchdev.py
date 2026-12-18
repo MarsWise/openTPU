@@ -1186,7 +1186,7 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                "__itruediv__"}
     tfn = bool(getattr(runner.cfg, "TFN", False))
     unary = {"silu": "silu", "sigmoid": "sigmoid", "tanh": "tanh", "relu": "relu",
-             "mish": "mish"}
+             "mish": "mish", "exp": "exp"}
     if tfn:
         unary.update(sin="sin", cos="cos", gelu="gelu")
 

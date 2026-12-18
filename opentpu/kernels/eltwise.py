@@ -16,6 +16,7 @@ UNARY = {
     "gelu_tanh": lib.gelu_tanh, "relu": lambda x: ol.maximum(x, 0.0), "mish": lib.mish,
     "sin": lambda x: ol.tfn("sin", x), "cos": lambda x: ol.tfn("cos", x),
     "quick_gelu": lambda x: x * lib.sigmoid(x * 1.702),     # (CLIP's)
+    "exp": lambda x: ol.exp2(x * 1.4426950408889634),       # e^x = 2^(x log2 e)
 }
 BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
           "div": lambda a, b: a * ol.recip(b)}
