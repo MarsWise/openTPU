@@ -248,7 +248,7 @@ def main(argv=None) -> int:
         cfgd = device_config(info)
 
         def backend(c, imgs):
-            return BoardBackend(c, imgs, transport=XdmaTransport(a.dev), model="lfm3-omni-2b")
+            return BoardBackend(c, imgs, transport=board.t, model="lfm3-omni-2b")   # (one transport: one device lock)
         ekw = dict(cfg=cfgd, backend=backend)
     else:
         from opentpu.isasim import board_config
@@ -303,7 +303,6 @@ def main(argv=None) -> int:
         check(agree >= 0.9, "depth decoder picks equal to fp32's (teacher forced, 12 codebooks a frame)",
               f"{agree:.3f} of {codes_tf.size} codes; {dt_tf / len(codes_tf):.2f} s a frame")
         # 2. free running: the same engine from position 0 again
-        getattr(e.backend, "close", lambda: None)()
         e = engine()
         for t in ids:
             e.step(t)
