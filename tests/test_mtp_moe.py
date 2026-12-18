@@ -648,8 +648,11 @@ def test_chatmoe_traces_each_turns_host_phases(tmp_path, monkeypatch, capsys):
             assert {p[0] for p in ph} <= set(chatmoe.PHASES), (x, i)
             assert all(0 <= p[1] <= p[2] for p in ph), (x, i)
             a0 = [p for p in ph if p[0] == "a0"]
-            assert len(a0) == 1 and a0[0][2] <= t["ttft_s"] + 1e-3, (x, i)
-            assert all(p[1] <= a0[0][1] for p in ph), (x, i)        # (none starts after a0)
+            if r["on_card"] and not r.get("mtp"):     # (the first token picked inside a device run: no host pick)
+                assert not a0, (x, i)
+            else:
+                assert len(a0) == 1 and a0[0][2] <= t["ttft_s"] + 1e-3, (x, i)
+                assert all(p[1] <= a0[0][1] for p in ph), (x, i)    # (none starts after a0)
             calls = [p for p in ph if p[0] == "prefill_layers"]
             assert len(calls) == len(rt["calls"]), (x, i)
             for p, c in zip(calls, rt["calls"]):        # (a call's s is inside its span)

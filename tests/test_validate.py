@@ -256,7 +256,7 @@ def _teacher_forced(mp, mod, dev):
         mp.setattr(m, "_v_parts", vp)
 
 
-def _unfolded_pv(pp, Vq, vs, D: int = 128, block=None, start: int = 0):
+def _unfolded_pv(pp, Vq, vs, D: int = 128, block=None, start: int = 0, exact: bool = False):
     """P.V with V's per-token scales applied after P is quantized (a wrong emulation)."""
     from opentpu.llm import qwen3 as Q3
     ppad = np.zeros(-(-len(pp) // D) * D)
