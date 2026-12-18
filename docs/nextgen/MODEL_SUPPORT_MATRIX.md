@@ -27,7 +27,12 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | Whisper large-v3-turbo | PARTIAL (PHYS, strict FPGA-native, ECC 0/0) | transcript = fp32 (17/17), encoder 120-200 s; only the encoder cos threshold fails: 0.977 over the speech rows (< 0.98; bf16 on the host 0.989) |
 | LFM3-Omni-2B text-to-speech, end to end | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-18) | tools/lfm3_omni_speech.py: backbone + depth decoder + Liquid Codec on the card; Whisper hears the prompt word for word; 3.36 s of speech in 21.7 s |
 | Liquid Codec (LFM3-Omni speech out) | DONE (PHYS, strict FPGA-native, ECC 0/0) | decode cos 0.99962 to fp32, log-mel 0.9883 to the recording, 11.1 s for 2 s audio |
-| Cactus Whistle (ASR) | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-19) | opentpu/llm/whistle.py + tools/whistle_card.py: transcript = fp32 21/21 tokens, encoder cos 0.9997; slow decode (no KV cache yet) |
+| Cactus Whistle (ASR) | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-19) | opentpu/llm/whistle.py + tools/whistle_card.py: transcript = fp32 21/21 tokens, encoder cos 0.9997; slow decode: ~30 s a token, ~5600 small device calls (fused mHC gates did not change it; fused decoder blocks next) |
+| IBM Granite 3.1 2B Instruct | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-19) | multipliers folded into the weights (llama.GraniteWeights): cos 0.9992-0.9999, next token = fp32, 4.77 tok/s; Galena-2B (a Granite fine-tune) queued |
+| Qwen3-Embedding-0.6B | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-19) | tools/embed_card.py: embeddings cos 0.997 to fp32, retrieval order = fp32 |
+| vllm-sr/d3-edge (Decision 3.0) | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-19) | opentpu/d3.py + tools/d3_card.py: non-causal Qwen3.5-0.8B + readout; option logits cos >= 0.9998, 4/4 answers = fp32, ~35 s a question |
+| FLUX.2 [klein] 4B | IMPLEMENTING (ISA on tiny random components) | opentpu/flux2.py + tools/flux2_card.py: diffusers pipeline under torchdev, weights streamed past DRAM; download and card run queued |
+| Inkling 2 Mini (26B MoE, looped) | NOT STARTED | estimate 4-6 weeks (NEW_MODELS_PROGRESS_2026-12-15) |
 | Cactus Mirage | BLOCKED | weights only; no reference implementation source |
 | Ivonar | PARTIAL | one Mamba step vs their RecurrentMixer FRAMEWORK VERIFIED (random weights); checkpoint not loaded |
 | SmolVLA 450M, Diffusion Policy 262.7M | PARTIAL | PHYS: DP 100 steps 3.8 s vs CPU 14.07 s; SmolVLA 10.14 s vs CPU 1.13 s (slower than CPU); closed-loop simulation NOT RUN |
