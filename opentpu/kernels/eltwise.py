@@ -20,6 +20,8 @@ UNARY = {
     "elu": lambda x: ol.maximum(x, 0.0) + ol.exp2(ol.minimum(x, 0.0) * 1.4426950408889634) - 1.0,
     "log": lambda x: ol.log2(x) * 0.6931471805599453,       # ln x = log2(x) ln 2
     "rsqrt": lambda x: ol.rsqrt(x),
+    "sqrt": lambda x: x * ol.rsqrt(ol.maximum(x, 1e-30)),   # (sqrt 0 = 0)
+    "neg": lambda x: x * -1.0,
 }
 BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
           "div": lambda a, b: a * ol.recip(b)}

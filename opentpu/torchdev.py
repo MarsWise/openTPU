@@ -118,6 +118,7 @@ class Runner:
         self._regions = []              # (addr, bytes): what the ISA simulator's images get
         self.cache_programs = cache_programs
         self._progs = {}                # call key -> (the programs as text, their Compiled)
+        self.stream, self.streamed = False, 0       # (_resident_or)
         self.weight_bytes = 0           # written once
         self.call_bytes = 0             # written per call (activations, programs)
 
@@ -150,6 +151,21 @@ class Runner:
         res = Resident(daddr, saddr, N, K, w.fmt)
         self._res[id(w)] = (res, w)
         return res
+
+    def _resident_or(self, w):
+        """w's Resident; with stream=True, w itself once DRAM is full (its call's image carries it: the weights of a
+        model larger than DRAM -- FLUX.2-klein's 4B transformer -- streamed from the host each call)."""
+        if self.stream and id(w) not in self._res:
+            try:
+                return self._resident_of(w)
+            except MemoryError:
+                self.streamed += 1
+                return w
+        return self._resident_of(w)
+
+    def release(self) -> None:
+        """Forget the resident weights (DRAM reused by the next model's: a pipeline's phases)."""
+        self._heap, self._res, self._regions, self._progs = self.cfg.DRAM_BYTES, {}, [], {}
 
     def _key(self, kernel, limit, args):
         """A call's program cache key: the kernel and each argument's shape (an
@@ -252,7 +268,7 @@ class Runner:
         also = tuple(_also)
         limit = None
         if self.resident:
-            args = {k: (self._resident_of(v) if isinstance(v, Weight) and v.shard is None else v)
+            args = {k: (self._resident_or(v) if isinstance(v, Weight) and v.shard is None else v)
                     for k, v in args.items()}
             # the call's data, then the program PROG_GAP above it, all below the weights
             limit = self._heap - PROG_GAP - 4 * self.cfg.IMEM_WORDS - 4096
@@ -376,7 +392,7 @@ def host_counter(cov: Coverage):
                     x, w = args[0], args[1]
                     cov.add("host", "linear", numel(x) // x.shape[-1] * w.numel())
                 elif name == "scaled_dot_product_attention":
-                    q, k = args[0], args[1]
+                    q, k = (args[0], args[1]) if len(args) >= 2 else (kwargs["query"], kwargs["key"])
                     cov.add("host", "sdpa", 2 * numel(q) * k.shape[-2])
                 elif name == "einsum":
                     cov.add("host", "einsum", 0)        # counted below by the inner op
@@ -393,6 +409,13 @@ def host_counter(cov: Coverage):
                         kwargs.get("training", args[2] if len(args) > 2 else False)) or name == "dropout" and \
                         float(kwargs.get("p", args[1] if len(args) > 1 else 0.5)) == 0.0:
                     return out                      # (dropout outside training: the input, a move)
+                if name == "interpolate" and kwargs.get("mode", args[3] if len(args) > 3 else "nearest") == "nearest":
+                    return out                      # (nearest upsampling: each value copied, a move)
+                if name in ("scatter", "scatter_", "index_put_", "index_put"):
+                    return out                      # (values placed at indices: a move)
+                if name in ("randn", "randn_like", "rand", "normal_", "uniform_"):
+                    cov.lookups[name] += out.numel() if isinstance(out, torch.Tensor) else 0
+                    return out                      # (the seed's noise: an input, like a tokenizer's ids)
                 if name in ("embedding", "embedding_bag", "index_select", "gather") and isinstance(out, torch.Tensor):
                     cov.lookups[name] += out.numel()        # (a table's rows gathered: data movement)
                     return out
@@ -1320,7 +1343,8 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                "__itruediv__"}
     tfn = bool(getattr(runner.cfg, "TFN", False))
     unary = {"silu": "silu", "sigmoid": "sigmoid", "tanh": "tanh", "relu": "relu",
-             "mish": "mish", "exp": "exp", "elu": "elu", "log": "log", "rsqrt": "rsqrt"}
+             "mish": "mish", "exp": "exp", "elu": "elu", "log": "log", "rsqrt": "rsqrt",
+             "sqrt": "sqrt", "neg": "neg", "__neg__": "neg"}
     if tfn:
         unary.update(sin="sin", cos="cos", gelu="gelu")
 
@@ -1337,6 +1361,42 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
         def __torch_function__(self, func, types, args=(), kwargs=None):
             kwargs = kwargs or {}
             name = getattr(func, "__name__", "")
+            if name == "scaled_dot_product_attention" and len(args) < 3 and "query" in kwargs:
+                kwargs = dict(kwargs)               # (diffusers passes query= key= value=)
+                args = (kwargs.pop("query"), kwargs.pop("key"), kwargs.pop("value")) + tuple(args)
+            if name == "scaled_dot_product_attention" and len(args) >= 3 and fp(args[0]) and \
+                    not float(kwargs.get("dropout_p", args[4] if len(args) > 4 else 0.0) or 0.0):
+                # F.scaled_dot_product_attention(q [B, H, Lq, d], k / v [B, KVH, Lk, d], attn_mask, dropout_p,
+                # is_causal, scale, enable_gqa) -> [B, H, Lq, d] as DeviceAttention (diffusers' attention processors)
+                q, k, v = args[:3]
+                mask = kwargs.get("attn_mask", args[3] if len(args) > 3 else None)
+                causal = bool(kwargs.get("is_causal", args[5] if len(args) > 5 else False))
+                att = DeviceAttention(runner, cov, q.shape[1], k.shape[1])
+                y, _ = att.hf(None, q, k.float(), v.float(), mask, scaling=kwargs.get("scale"), is_causal=causal)
+                return y.transpose(1, 2).contiguous()
+            if name in ("layer_norm", "rms_norm") and fp(args[0]) and args[0].numel() >= min_elems:
+                # F.layer_norm(x, shape, weight, bias, eps) / F.rms_norm(x, shape, weight, eps) over the last dim
+                x = args[0]
+                al = list(args) + [None] * 5
+                shape = kwargs.get("normalized_shape", al[1])
+                N = x.shape[-1]
+                if tuple(shape) == (N,):
+                    w = kwargs.get("weight", al[2])
+                    if name == "layer_norm":
+                        b, eps = kwargs.get("bias", al[3]), kwargs.get("eps", al[4])
+                        eps = 1e-5 if eps is None else eps
+                    else:
+                        b, eps = None, kwargs.get("eps", al[3])
+                        eps = torch.finfo(torch.float32).eps if eps is None else eps
+                    vec = lambda t, d: (np.full(N, d, np.float32) if t is None
+                                        else t.detach().float().reshape(N).contiguous().numpy().copy())
+                    A = x.reshape(-1, N).contiguous().numpy()
+                    if name == "layer_norm":
+                        y = runner.rows(E.layer_norm, {"x": A}, N, {"w": vec(w, 1.0), "b": vec(b, 0.0)}, eps=float(eps))
+                    else:
+                        y = runner.rows(E.rms_norm, {"x": A}, N, {"w": vec(w, 1.0)}, eps=float(eps))
+                    cov.delems[name] += y.size
+                    return torch.from_numpy(y).reshape(x.shape)
             if name == "elu" and len(args) == 1 and float(kwargs.get("alpha", 1.0)) == 1.0 and \
                     not kwargs.get("inplace", False) and set(kwargs) <= {"alpha", "inplace"}:
                 kwargs = {}                          # (ELU with alpha 1: EnCodec's)
