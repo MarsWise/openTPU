@@ -249,3 +249,13 @@ def test_bit_centres_and_the_per_bit_tap_strobes():
     assert k.log == [("ddrphy_dly_sel", 8), ("ddrphy_dly_sel_bits", 32), ("ddrphy_rdly_dq_rst", 1),
                      ("ddrphy_rdly_dq_inc", 1), ("ddrphy_rdly_dq_inc", 1),
                      ("ddrphy_dly_sel_bits", 0xFF), ("ddrphy_dly_sel", 0)]
+
+
+def test_even_window_centre_left_by_default_right_on_request(monkeypatch):
+    from opentpu.host import loadcal
+    errs = [1] * 10 + [0] * 4 + [1] * 18
+    monkeypatch.delenv(loadcal.ENV_EVEN_RIGHT, raising=False)
+    assert loadcal.window(errs) == (10, 4, 11)
+    monkeypatch.setenv(loadcal.ENV_EVEN_RIGHT, "1")
+    assert loadcal.window(errs) == (10, 4, 12)
+    assert loadcal.window([1] * 11 + [0] * 3 + [1] * 18) == (11, 3, 12)       # an odd run: its middle either way

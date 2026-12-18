@@ -28,6 +28,7 @@ def main(argv=None) -> int:
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--out", default="/tmp/ddr_refine_check.jsonl")
+    ap.add_argument("--env", default=None, help="the A/B switch's environment variable (default: OTPU_LOAD_REFINE)")
     a = ap.parse_args(argv)
     os.environ.setdefault("OTPU_LOAD_KIND", "ternary:4")
     from opentpu.host import loadcal, memcal
@@ -35,9 +36,10 @@ def main(argv=None) -> int:
     from ddr_lane_sweep import decode
     f = open(a.out, "a", encoding="utf-8")
     summary = {True: [], False: []}
+    env = a.env or loadcal.ENV_REFINE
     for i in range(2 * a.rounds):
         on = i % 2 == 0
-        os.environ[loadcal.ENV_REFINE] = "1" if on else "0"
+        os.environ[env] = "1" if on else "0"
         b = Board(XdmaTransport(a.dev), check=False)
         out = loadcal.calibrate_until(b, 4, 5, log=lambda m: print("   " + m, flush=True))
         lanes = {ch: [(x["tap"], x["taps"], x.get("refined")) for x in out["channels"][ch]["lanes"]]
@@ -52,20 +54,20 @@ def main(argv=None) -> int:
         b.close()
         clean = ok and ecc is not None and not any(any(e) for e in ecc)
         summary[on].append(clean)
-        rec = {"i": i, "refine": on, "ok": ok, "ecc": ecc, "clean": clean, "note": note,
+        rec = {"i": i, "env": env, "refine": on, "ok": ok, "ecc": ecc, "clean": clean, "note": note,
                "seconds": round(time.time() - t0, 1),
                "taps": {ch: [x[0] for x in lanes[ch]] for ch in (0, 1)},
                "windows": {ch: [x[1] for x in lanes[ch]] for ch in (0, 1)},
                "refined": {ch: {m: x[2] for m, x in enumerate(lanes[ch]) if x[2]} for ch in (0, 1)}}
         f.write(json.dumps(rec) + "\n")
         f.flush()
-        print(f"== {i}: refine {'on ' if on else 'off'} ch0 taps {rec['taps'][0]} windows {rec['windows'][0]}; "
+        print(f"== {i}: {env} {'on ' if on else 'off'} ch0 taps {rec['taps'][0]} windows {rec['windows'][0]}; "
               f"ch1 taps {rec['taps'][1]} windows {rec['windows'][1]}; decode {'ok' if ok else 'FAILED'} "
               f"ECC {ecc} -> {'CLEAN' if clean else 'NOT CLEAN'}", flush=True)
     for on in (True, False):
-        print(f"== refine {'on' if on else 'off'}: {sum(summary[on])} of {len(summary[on])} calibrations "
+        print(f"== {env} {'on' if on else 'off'}: {sum(summary[on])} of {len(summary[on])} calibrations "
               f"clean under the decode", flush=True)
-    os.environ[loadcal.ENV_REFINE] = "0"
+    os.environ[env] = "0"
     print("== fresh calibration (ddr_cal_gate) to leave the card as the runs expect", flush=True)
     return subprocess.call([sys.executable, str(ROOT / "tools/ddr_cal_gate.py")], cwd=str(ROOT))
 
