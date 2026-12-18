@@ -1,4 +1,4 @@
-# MODEL_SUPPORT_MATRIX (generated from FINAL_STATUS.md section D; 2026-11-30)
+# MODEL_SUPPORT_MATRIX (from FINAL_STATUS.md section D, 2026-11-30; rows added 2026-12-18)
 
 Status words follow FINAL_STATUS.md. FPGA-native means the strict audit block reports HOST COMPUTE OPERATORS = 0 with ECC 0/0 on a card run;
 no model below is declared FPGA-native unless a card log with that audit block is recorded. YOLO26n: device placement changed in commit d0d648b5
@@ -19,7 +19,13 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | Stable Diffusion 1.5 LCM-LoRA + TAESD 512 px | PARTIAL | PHYS pass, 43.8 s, 5.84 G cycles, ECC 0/0, strict audit 43,187 programs; diffusers reference NOT RUN; cache-hit crash fixed (SOFTWARE VERIFIED, card NOT RUN); 256/768/1024 px, other steps/seeds NOT RUN |
 | Kokoro 82M | DONE (PHYS, ECC 0/0; historical, not rerun on the current HEAD) | whole graph A+B on the card (every model operation on the device; host: phonemes to ids, voice row, rounding of the durations, seed): durations equal to hexgrad's modules, F0/N cos 0.99999, log-mel cos 0.9945 / 0.9931 (2 phrases), RTF 1.65 on a plan-cache miss, 2.5 s for 1.52 s audio on a hit (ebfd5770, 16b4564a-lean); the new audit block has NOT been printed by a card run yet; FINAL_STATUS before this edit wrongly said the graph was not verified |
 | Woof | PARTIAL | prefix pass 8 blocks ISA cos 0.99977; frame loop, flow head, SEANet decoder NOT DONE |
-| MusicGen-small | PARTIAL | one decoder layer ISA cos 0.99999; T5, 4-codebook delay pattern, CFG, sampling, EnCodec NOT DONE (CC-BY-NC licence noted) |
+| MusicGen-small | PARTIAL (PHYS run, accuracy check pending) | whole model through torchdev on the card 2026-12-18 (85b12ad): 100% of MACs on the device (T5 relative-bias attention, decoder, EnCodec convs and LSTM), 67 s for 50 frames, ECC 0/0; host: token loop, delay pattern, CFG mix, greedy pick (so not strict); greedy waveform cos 0.69 to fp32 (a token flip); teacher-forced logits and EnCodec-on-reference-codes checks added (5f9aa78), card rerun queued |
+| LFM3-VL-2B | DONE (PHYS, ECC 0/0, 2026-12-18) | tools/lfm3_vl_card.py: image rows cos 0.998, 75 prompt rows >= 0.9975 to the fp32 decoder, 32 / 32 greedy tokens = transformers fp32, 8.29 tok/s, strict FPGA-only, FPGA-NATIVE |
+| Ternary Bonsai 1.7B, Decider-2B, Ling-mini-2.0, Qwen3.5-35B-A3B | DONE (PHYS, ECC 0/0, 2026-12-17/18) | VERIFIED_RESULTS.csv; Bonsai 1.7B 13.63 tok/s with the TGSC GRQ layout (was 2.01); the two MoEs stream experts (0.02 - 0.10 tok/s) |
+| Tacit-1.7B, Qwen3-Coder-30B-A3B, MiniCPM5-15B-A2.5B | PARTIAL (PHYS) | greedy tokens = fp32, one prompt row under the cos threshold (BOS row 0.9864 / 0.8435; 0.9278) |
+| Nanbeige 4.3 3B | PARTIAL | int8 image 5.5 GB > 4 GB DRAM; fp4: cos to 0.948 and the next token differs; int8 attention + nvfp4 MLP queued |
+| Whisper large-v3-turbo | IMPLEMENTING | torchdev encoder-decoder ISA cos 0.9996 (tiny); card run in progress (encoder ~160 s a layer: host-bound) |
+| Liquid Codec (LFM3-Omni speech out) | IMPLEMENTING | opentpu/liquid_codec.py from the checkpoint's code (read, not run); real-weight decode ISA cos 0.998, 100% MACs on the device; card rerun queued |
 | Cactus Whistle, Mirage | BLOCKED | weights only; no reference implementation source |
 | Ivonar | PARTIAL | one Mamba step vs their RecurrentMixer FRAMEWORK VERIFIED (random weights); checkpoint not loaded |
 | SmolVLA 450M, Diffusion Policy 262.7M | PARTIAL | PHYS: DP 100 steps 3.8 s vs CPU 14.07 s; SmolVLA 10.14 s vs CPU 1.13 s (slower than CPU); closed-loop simulation NOT RUN |
