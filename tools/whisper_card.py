@@ -57,6 +57,9 @@ def main(argv=None) -> int:
     ap.add_argument("--language", default="en")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--wsplit", action="store_true", help="int8 hi + lo weight halves (about 16-bit weights)")
+    ap.add_argument("--profile-layers", type=int, default=0,
+                    help="timing only: the encoder's first N layers on the device under cProfile, the Runner's "
+                         "compile / device / bytes split and the top host functions; no checks")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args(argv)
@@ -114,6 +117,28 @@ def main(argv=None) -> int:
     for layer in m.model.encoder.layers:
         layer.register_forward_hook(progress)
     print(f"{moved} modules on the device (weights {'int8 hi + lo' if a.wsplit else 'int8'})", flush=True)
+    if a.profile_layers:
+        import cProfile
+        import pstats
+        enc_m = m.model.encoder
+        x = torch.nn.functional.gelu(enc_m.conv1(feat))
+        x = torch.nn.functional.gelu(enc_m.conv2(x)).permute(0, 2, 1) + enc_m.embed_positions.weight[:1500]
+        pr = cProfile.Profile()
+        with contextlib.ExitStack() as st, torch.no_grad():
+            st.enter_context(TD.host_counter(cov))
+            st.enter_context(TD.device_ops(runner, cov, min_elems=1))
+            for i, layer in enumerate(enc_m.layers[:a.profile_layers]):
+                t0 = time.time()
+                pr.enable()
+                y = layer(x, None)
+                x = y[0] if isinstance(y, tuple) else y
+                pr.disable()
+                print(f"layer {i}: {time.time() - t0:.1f} s", flush=True)
+        print(f"runner: compile {runner.compile_s:.1f} s, device (incl. transfers) {runner.device_s:.1f} s, "
+              f"{runner.call_bytes / 1e9:.2f} GB in calls, {dict(runner.stats)}", flush=True)
+        pstats.Stats(pr).sort_stats("cumulative").print_stats(30)
+        pstats.Stats(pr).sort_stats("tottime").print_stats(20)
+        return 0
     with contextlib.ExitStack() as st, torch.no_grad():
         st.enter_context(TD.host_counter(cov))
         st.enter_context(TD.device_ops(runner, cov, min_elems=1))
