@@ -27,7 +27,8 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | Whisper large-v3-turbo | PARTIAL (PHYS, strict FPGA-native, ECC 0/0) | transcript = fp32 (17/17), encoder 120-200 s; only the encoder cos threshold fails: 0.977 over the speech rows (< 0.98; bf16 on the host 0.989) |
 | LFM3-Omni-2B text-to-speech, end to end | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-18) | tools/lfm3_omni_speech.py: backbone + depth decoder + Liquid Codec on the card; Whisper hears the prompt word for word; 3.36 s of speech in 21.7 s |
 | Liquid Codec (LFM3-Omni speech out) | DONE (PHYS, strict FPGA-native, ECC 0/0) | decode cos 0.99962 to fp32, log-mel 0.9883 to the recording, 11.1 s for 2 s audio |
-| Cactus Whistle, Mirage | BLOCKED | weights only; no reference implementation source |
+| Cactus Whistle (ASR) | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-19) | opentpu/llm/whistle.py + tools/whistle_card.py: transcript = fp32 21/21 tokens, encoder cos 0.9997; slow decode (no KV cache yet) |
+| Cactus Mirage | BLOCKED | weights only; no reference implementation source |
 | Ivonar | PARTIAL | one Mamba step vs their RecurrentMixer FRAMEWORK VERIFIED (random weights); checkpoint not loaded |
 | SmolVLA 450M, Diffusion Policy 262.7M | PARTIAL | PHYS: DP 100 steps 3.8 s vs CPU 14.07 s; SmolVLA 10.14 s vs CPU 1.13 s (slower than CPU); closed-loop simulation NOT RUN |
 | Native vLLM platform | PARTIAL | plugin, BitNet 4 slots verified earlier; device sampling/RNG/logprobs and lifecycle gaps per R7_GAP_MATRIX |
