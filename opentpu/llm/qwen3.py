@@ -195,6 +195,10 @@ class Weights(Mapping):
                 if k.startswith(skip):
                     continue
                 self._where[k.replace("model.language_model.", "model.", 1)] = (h, k, None)
+        if self._where and not any(k.startswith(("model.", "lm_head.")) for k in self._where):
+            # a bare base model's checkpoint (Qwen3-Embedding: embed_tokens.*, layers.*, norm.*): its names under
+            # model.* as a causal LM's
+            self._where = {"model." + k: v for k, v in self._where.items()}
         self._split_fused(Path(model_dir))
         self._small: dict = {}
         self._big: tuple | None = None
