@@ -150,6 +150,17 @@ def main(argv=None) -> int:
             print(f"layer {i}: out {cosine(yd.numpy(), yr.numpy()):.5f} (|x| max {float(x.abs().max()):.0f}); {line}",
                   flush=True)
             x = yr
+        with contextlib.ExitStack() as st, torch.no_grad():         # the stem and the final LayerNorm, each fed fp32's input
+            st.enter_context(TD.host_counter(cov))
+            st.enter_context(TD.device_ops(runner, cov, min_elems=1))
+            ed = m.model.encoder
+            sd = torch.nn.functional.gelu(ed.conv2(torch.nn.functional.gelu(ed.conv1(feat)))).permute(0, 2, 1)
+            nd = ed.layer_norm(x)
+        with torch.no_grad():
+            sr = torch.nn.functional.gelu(er.conv2(torch.nn.functional.gelu(er.conv1(feat)))).permute(0, 2, 1)
+            nr = er.layer_norm(x)
+        print(f"stem (conv1, conv2, GELU) {cosine(sd.numpy(), sr.numpy()):.5f}; final layer_norm {cosine(nd.numpy(), nr.numpy()):.5f}"
+              f" (its input |x| max {float(x.abs().max()):.0f})", flush=True)
         return 0
     if a.profile_layers:
         import cProfile
