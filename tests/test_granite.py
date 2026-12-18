@@ -17,7 +17,7 @@ def test_granite_folding_matches_transformers(tmp_path):
     from safetensors.torch import save_file
     from opentpu.llm import load_spec
     from opentpu.llm.qwen3 import Engine, load_weights, reference_logits
-    cfg = transformers.GraniteConfig(vocab_size=300, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
+    cfg = transformers.GraniteConfig(vocab_size=301, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
                                      num_attention_heads=4, num_key_value_heads=2, embedding_multiplier=12.0,
                                      attention_multiplier=0.015625, residual_multiplier=0.22, logits_scaling=8.0,
                                      tie_word_embeddings=True, rope_theta=5e6, bos_token_id=0, eos_token_id=0,
