@@ -202,6 +202,8 @@ class Runner:
         self.stats["cached"] += 1
         return Compiled(self.cfg, comp0.programs, stores, layout), dram.images
 
+    WIDE = 4096                                 # the widest row an elementwise run takes as it is
+
     def rows(self, kernel, xs: dict, N: int, vecs: dict | None = None, out_cols: int = 0,
              **kw) -> np.ndarray:
         """A row-wise kernel (kernels/eltwise.py) over [M, N] arrays xs (by argument name, the
@@ -209,6 +211,17 @@ class Runner:
         programs fit IMEM."""
         from .runtime import Input, Output
         M = next(iter(xs.values())).shape[0]
+        if N > self.WIDE and M == 1 and kw.get("brow") and vecs:     # (one row and its [N] operand: the same shape)
+            xs = {**xs, **{k: np.asarray(v).reshape(1, N) for k, v in vecs.items()}}
+            vecs, kw = None, {k: v for k, v in kw.items() if k != "brow"}
+        if N > self.WIDE and not vecs and not out_cols and not kw.get("brow") and not kw.get("bcol") and \
+                kernel.__name__ in ("unary", "scalar_fn", "affine", "binary"):
+            # an elementwise op on rows wider than TMEM takes (a 2 s waveform: 48000 samples a row) runs on the same
+            # elements as narrower rows (a reshape: the same order)
+            tot = M * N
+            w = next((w for w in range(self.WIDE, 0, -1) if tot % w == 0), 1)
+            y = self.rows(kernel, {k: np.ascontiguousarray(v).reshape(-1, w) for k, v in xs.items()}, w, **kw)
+            return y.reshape(M, N)
         NO = out_cols or N                       # the result's columns (y [M, NO])
         out = np.empty((M, NO), np.float32)
         steps = self.__dict__.setdefault("_row_steps", {})
@@ -1191,7 +1204,7 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                "__itruediv__"}
     tfn = bool(getattr(runner.cfg, "TFN", False))
     unary = {"silu": "silu", "sigmoid": "sigmoid", "tanh": "tanh", "relu": "relu",
-             "mish": "mish", "exp": "exp"}
+             "mish": "mish", "exp": "exp", "elu": "elu"}
     if tfn:
         unary.update(sin="sin", cos="cos", gelu="gelu")
 
@@ -1208,6 +1221,9 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
         def __torch_function__(self, func, types, args=(), kwargs=None):
             kwargs = kwargs or {}
             name = getattr(func, "__name__", "")
+            if name == "elu" and len(args) == 1 and float(kwargs.get("alpha", 1.0)) == 1.0 and \
+                    not kwargs.get("inplace", False) and set(kwargs) <= {"alpha", "inplace"}:
+                kwargs = {}                          # (ELU with alpha 1: EnCodec's)
             if name in unary and len(args) == 1 and not kwargs.get("inplace", False) and \
                     set(kwargs) <= {"inplace"} and fp(args[0]) and args[0].numel() >= min_elems:
                 a = args[0]

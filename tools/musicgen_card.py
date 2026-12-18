@@ -88,10 +88,22 @@ def main() -> int:
     with torch.no_grad():
         want = ref.generate(**inp, do_sample=False, max_new_tokens=a.frames, guidance_scale=3.0)
     print(f"reference generate (fp32, host): {time.time() - t0:.1f} s, audio {tuple(want.shape)}", flush=True)
-    codes = None
+    seen = {}
+    dec0 = ref.audio_encoder.decode
+
+    def grab(audio_codes, *aa, **kk):                          # (the reference's codes, as EnCodec gets them)
+        seen["codes"] = audio_codes.clone()
+        return dec0(audio_codes, *aa, **kk)
+    ref.audio_encoder.decode = grab
     with torch.no_grad():
-        out = ref.generate(**inp, do_sample=False, max_new_tokens=a.frames, guidance_scale=3.0, return_dict_in_generate=True)
-    seqs = out.sequences                                       # [B, 1 or C, samples]
+        ref.generate(**inp, do_sample=False, max_new_tokens=a.frames, guidance_scale=3.0)
+    ref.audio_encoder.decode = dec0
+    codes = seen["codes"]                                      # [1, 1, K, T]
+    K, T = codes.shape[-2:]
+    tf_codes = codes.reshape(K, T)[:, :min(T, 24)]
+    with torch.no_grad():
+        tf_want = teacher_forced(ref, inp["input_ids"], inp["attention_mask"], tf_codes)
+        wav_want = ref.audio_encoder.decode(codes, [None]).audio_values
     board = ecc0 = None
     if a.backend == "isa":
         from opentpu.isasim import lean_config
@@ -107,6 +119,16 @@ def main() -> int:
     cov = TD.Coverage()
     n = to_device_all(model, runner, cov, a.wsplit)
     print(f"{n} modules on the device", flush=True)
+    # 1. teacher-forced decoder logits on the reference's codes; 3. EnCodec decode of the reference's codes
+    with device_context(runner, cov), torch.no_grad():
+        tf_got = teacher_forced(model, inp["input_ids"], inp["attention_mask"], tf_codes)
+        wav_got = model.audio_encoder.decode(codes, [None]).audio_values
+    tc = [cosine(tf_got[k].numpy(), tf_want[k].numpy()) for k in range(K)]
+    agree = float((tf_got.argmax(-1) == tf_want.argmax(-1)).float().mean())
+    check(min(tc) > 0.99, "teacher-forced decoder logits per codebook close to fp32",
+          f"cos {' '.join(f'{c:.4f}' for c in tc)}; argmax agreement {agree:.3f} over {tf_codes.shape[1]} frames")
+    ec = cosine(wav_got.numpy(), wav_want.numpy())
+    check(ec > 0.99, "EnCodec decode of the reference's codes on the device close to fp32", f"waveform cos {ec:.5f}")
     # 2. the device's own greedy generation
     t0 = time.time()
     with device_context(runner, cov), torch.no_grad():
@@ -116,7 +138,10 @@ def main() -> int:
     m = min(len(w), len(g))
     wav_cos = cosine(w[:m], g[:m])
     print(f"waveform cosine device vs fp32 {wav_cos:.5f} ({m} samples; a greedy token flip shifts later audio)", flush=True)
-    check(m > 0 and wav_cos > 0.9, "device audio close to the fp32 reference's (greedy; first frames)", f"cos {wav_cos:.5f}")
+    first = int(0.25 * sr) if (sr := model.config.audio_encoder.sampling_rate) else m
+    c0 = cosine(w[:min(m, first)], g[:min(m, first)])
+    print(f"waveform cosine of the first 0.25 s {c0:.5f} (whole: a greedy token flip shifts later audio; informational)",
+          flush=True)
     sr = model.config.audio_encoder.sampling_rate
     with wave.open(a.out, "wb") as f:
         f.setnchannels(1)
@@ -132,7 +157,7 @@ def main() -> int:
     PL.host("token loop, delay pattern, embedding lookups, guidance mix, greedy pick", "pick", "host (generate())")
     print(PL.report(), flush=True)
     ST.audit_print(PL, "MusicGen small (decoder, T5, EnCodec decode)", cycles=runner.cycles,
-                   reference=f"HF fp32 greedy waveform cosine {wav_cos:.5f}")
+                   reference=f"HF fp32: teacher-forced cos min {min(tc):.4f}, EnCodec {ec:.5f}, greedy waveform {wav_cos:.5f}")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
 
