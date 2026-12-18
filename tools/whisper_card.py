@@ -72,9 +72,10 @@ def main(argv=None) -> int:
         print(f"CHECK {'PASS' if ok else 'FAIL'}: {what}" + (f" ({detail})" if detail else ""), flush=True)
         fails += 0 if ok else 1
 
-    PL.host("WAV read, resampling to 16 kHz, log-mel features (WhisperFeatureExtractor)", "preprocess",
+    PL.host("WAV read, resampling to 16 kHz, log-mel features (WhisperFeatureExtractor)", "io",
             "input preparation before the encoder")
-    PL.host("tokenizer; the greedy loop's bookkeeping (transformers generate)", "text")
+    PL.host("tokenizer", "text")
+    PL.host("the greedy loop: argmax of the device's logits (transformers generate)", "pick", "host argmax")
     PL.host("fp32 reference model (a check)", "check", "not part of the run")
     fe = WhisperFeatureExtractor.from_pretrained(a.model)
     tok = WhisperTokenizer.from_pretrained(a.model)

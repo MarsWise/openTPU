@@ -750,6 +750,10 @@ class DeviceAttention:
             am = attention_mask[:, 0] if attention_mask.dim() == 4 else attention_mask
             m = am if am.dtype == torch.bool else (am == 0)
             m = m.expand(B, Lq, Lk)
+        empty = ~m.any(-1)
+        if empty.any():                     # a row that sees no key (MusicGen's unconditional half: an all-padding
+            #                                 text) attends to every key, as eager attention's finfo.min mask makes it
+            m = m | empty[..., None]
         y = self(m, B, d, query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
                  heads=(H, key.shape[1]), scale=scaling)
         return y.reshape(B, Lq, H, d), None
@@ -767,13 +771,14 @@ class DeviceAttention:
             am = attention_mask.detach()
             am = torch.where(am, 0.0, -torch.inf) if am.dtype == torch.bool else am.float()
             bias = bias + am                    # (a layout step on the host: the two additive terms as one bias array)
-        bias = bias.expand(B, H, Lq, Lk).cpu().numpy()
+        bias = bias.expand(B, H, Lq, Lk).clone()
+        dead = ~torch.isfinite(bias).any(-1, keepdim=True)
+        bias = torch.where(dead, 0.0, bias)    # (a row that sees no key: every key, as above)
+        bias = torch.clamp(bias, min=-1e30).cpu().numpy()
         scale = d ** -0.5 if scaling is None else float(scaling)
         dp = A.up(d, self.runner.cfg.D)
         outs = []
         for b in range(B):
-            if not np.isfinite(bias[b]).any(axis=-1).all():
-                raise NotImplementedError("a query row that sees no key")
             q = query[b].transpose(0, 1).detach().float().cpu().numpy()
             k = key[b].transpose(0, 1).detach().float().cpu().numpy()
             v = value[b].transpose(0, 1).detach().float().cpu().numpy()

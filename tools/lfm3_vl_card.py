@@ -155,7 +155,7 @@ def main(argv=None) -> int:
         print(f"CHECK {'PASS' if ok else 'FAIL'}: {what}" + (f" ({detail})" if detail else ""), flush=True)
         fails += 0 if ok else 1
 
-    PL.host("image decode, resize, rescale / normalize, patch grouping (Qwen2-VL image processor)", "preprocess",
+    PL.host("image decode, resize, rescale / normalize, patch grouping (Qwen2-VL image processor)", "io",
             "input preparation before the tower")
     PL.host("chat template, tokenizer, the image token expanded to the projector's rows", "text")
     PL.host("fp32 reference model (a check)", "check", "not part of the run")

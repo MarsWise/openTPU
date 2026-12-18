@@ -59,8 +59,8 @@ def main(argv=None) -> int:
         nonlocal fails
         print(f"CHECK {'PASS' if ok else 'FAIL'}: {what}" + (f" ({detail})" if detail else ""), flush=True)
         fails += 0 if ok else 1
-    PL.host("WAV read and the codec's encoder (fp32: the input codes)", "preprocess", "input preparation")
-    PL.host("FSQ index arithmetic (a table lookup), x6 nearest repeat, overlap-add", "layout")
+    PL.host("WAV read and the codec's encoder (fp32: the input codes)", "io", "input preparation")
+    PL.host("FSQ index arithmetic (a table lookup), x6 nearest repeat, overlap-add", "io", "layout")
     codec = LiquidCodec(a.codec)
     audio = torch.from_numpy(read_wav(a.audio, 24000))[None, :int(a.seconds * 24000)]
     with torch.no_grad():
