@@ -108,7 +108,8 @@ def window(errs) -> tuple[int, int, int | None]:
     """(start, length, centre) of the longest run of taps with no wrong beat; an even run's
     centre is the left of its two middles, the right one with OTPU_EVEN_RIGHT=1 (ch0 lane 0 on the
     YPCB-00338, 2026-12-17: BIST window 10 .. 13 under the load, a Qwen3.5-2B decode clean at 12
-    and 8 - 188 corrected words at 11 and 13, in three calibrations)."""
+    and 8 - 188 corrected words at 11 and 13, in three calibrations). Rejected as a default: on every lane
+    it left ch0 with 30 - 43 corrected words in 4 of 4 calibrations (lane 1 at 14 of 11 .. 14), the left middle 0 in 3 of 3."""
     import os
     start, n = ddrcal.Dram.windows(errs)
     right = os.environ.get(ENV_EVEN_RIGHT, "0") == "1"
