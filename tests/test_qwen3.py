@@ -541,3 +541,20 @@ def test_tiny_prefill_chunk_with_mm_replay_on_rtl(tiny, have_verilator, mcols, w
     v = spec.vocab
     lg = drams[0][io["logits"] + 4 * 7 * v:io["logits"] + 4 * 8 * v].view(np.float32)
     assert np.array_equal(lg, want)
+
+
+def test_hidden_out_is_the_final_norm_row(tiny):
+    """Spec.hidden_out: Engine.hidden() is the step's final-norm row (an embedding model's output: Qwen3-Embedding's
+    last-token pooling) against transformers' last_hidden_state; the logits as without it."""
+    from dataclasses import replace
+    m, W, spec = tiny
+    toks = [int(t) for t in np.random.default_rng(1).integers(0, 1000, 9)]
+    with torch.no_grad():
+        want = m.model(torch.tensor([toks])).last_hidden_state[0].numpy()
+    e1, e0 = Engine(replace(spec, hidden_out=True), W, cap=256), Engine(spec, W, cap=256)
+    hid = []
+    for t in toks:
+        a, b = np.asarray(e1.step(t)), np.asarray(e0.step(t))
+        assert np.array_equal(a, b)
+        hid.append(e1.hidden())
+    assert _cos(np.stack(hid), want).min() > 0.995

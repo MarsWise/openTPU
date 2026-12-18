@@ -87,6 +87,7 @@ class Spec:
     #                           tied int8 LM head holds them: the device gathers them from it,
     #                           kernels.gather.gather_row)
     formats: str = ""         # weight formats per kind over the image's wformat (KINDS)
+    hidden_out: bool = False  # the final norm's row also stored (io["hout"], Engine.hidden): an embedding model's output
     # BitNet b1.58 (opentpu/llm/bitnet.py) runs on this code with:
     subln: bool = False       # RMSNorm of the attention output before W_o (attn_sub_norm) and of
     #                           act(gate) * up before W_down (ffn_sub_norm), the whole F row
@@ -1046,6 +1047,8 @@ class Image(EmbedHost):
         self.io = {"x": b.alloc(4 * H * R), "cos": b.alloc(2 * rd * R),
                    "sin": b.alloc(2 * rd * R), "gf": b.alloc(4 * H),
                    "logits": b.alloc(4 * spec.vocab * R)}
+        if getattr(spec, "hidden_out", False):
+            self.io["hout"] = b.alloc(4 * H * R)
         self.v6planes = ATTN_BLOCK // D
         if kv == "k6v6":                    # the GRQ scale planes of P'.V (fp32 1.0, KVDesc.v6)
             self.io["v6ones"] = b.alloc(4 * dk * self.v6planes)
@@ -1372,6 +1375,7 @@ class Image(EmbedHost):
             x=_tdesc(self.io["x"], (1, H)), cos=_tdesc(self.io["cos"], (rh,)),
             sin=_tdesc(self.io["sin"], (rh,)), g_final=_tdesc(self.io["gf"], (H,)),
             logits=_tdesc(self.io["logits"], (1, spec.vocab)),
+            hout=_tdesc(self.io["hout"], (1, H)) if "hout" in self.io else None,
             xr=_tdesc(self.io["x"], (self.rows, H)),
             cosr=_tdesc(self.io["cos"], (self.rows, rh)),
             sinr=_tdesc(self.io["sin"], (self.rows, rh)),
