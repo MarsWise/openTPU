@@ -1229,13 +1229,13 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                "__itruediv__"}
     tfn = bool(getattr(runner.cfg, "TFN", False))
     unary = {"silu": "silu", "sigmoid": "sigmoid", "tanh": "tanh", "relu": "relu",
-             "mish": "mish", "exp": "exp", "elu": "elu", "log": "log"}
+             "mish": "mish", "exp": "exp", "elu": "elu", "log": "log", "rsqrt": "rsqrt"}
     if tfn:
         unary.update(sin="sin", cos="cos", gelu="gelu")
 
-    def fp(t):
+    def fp(t):              # (a parameter under no_grad counts: T5LayerNorm's weight * x)
         return isinstance(t, torch.Tensor) and t.dtype == torch.float32 and \
-            not t.requires_grad and t.dim() >= 1
+            not (t.requires_grad and torch.is_grad_enabled()) and t.dim() >= 1
 
     def done(name, a, y, key):
         cov.delems[key] += y.size
@@ -1320,7 +1320,32 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                     cov.delems["argmax"] += M * N
                     idx = torch.from_numpy(y[:, 1].astype(np.int64)).reshape(a.shape[:-1])
                     return idx.unsqueeze(-1) if keep else idx
+            if name in ("clamp", "clip", "clamp_min", "clamp_max") and len(args) >= 1 and fp(args[0]) and \
+                    args[0].numel() >= min_elems:
+                lo = kwargs.get("min", args[1] if len(args) > 1 and name != "clamp_max" else None)
+                hi = kwargs.get("max", args[2] if len(args) > 2 else (args[1] if name == "clamp_max" and len(args) > 1
+                                                                       else None))
+                if all(v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)) for v in (lo, hi)):
+                    a = args[0]
+                    N = a.shape[-1]
+                    y = runner.rows(E.clamp, {"x": a.reshape(-1, N).contiguous().numpy()}, N,
+                                    lo=-3.0e38 if lo is None else float(lo), hi=3.0e38 if hi is None else float(hi))
+                    cov.delems["clamp"] += y.size
+                    return torch.from_numpy(y).reshape(a.shape)
             op = ops.get(name)
+            if op is not None and len(args) == 2 and not kwargs and isinstance(args[0], torch.Tensor) and \
+                    isinstance(args[1], torch.Tensor) and fp(args[0]) != fp(args[1]) and \
+                    (args[0].dtype in (torch.int64, torch.int32, torch.bool) or
+                     args[1].dtype in (torch.int64, torch.int32, torch.bool)):
+                # an integer / boolean operand (a 0 / 1 mask times hidden states: MusicGen's encoder rows) as fp32
+                args = tuple(t if t.dtype == torch.float32 else t.float() for t in args)
+            if op is not None and len(args) == 2 and not kwargs and isinstance(args[0], torch.Tensor) and \
+                    isinstance(args[1], torch.Tensor) and args[0].dim() == 0 and fp(args[1]) and \
+                    args[0].dtype == torch.float32 and op in ("add", "mul") and name not in inplace:
+                args = (args[1], float(args[0]))     # (a 0-d tensor + rows: EnCodec's sum starting at full((), 0))
+            if op is not None and len(args) == 2 and not kwargs and isinstance(args[1], torch.Tensor) and \
+                    args[1].dim() == 0 and args[1].dtype == torch.float32:
+                args = (args[0], float(args[1]))
             if op is not None and len(args) == 2 and not kwargs:
                 a, b = args
                 num = isinstance(b, (int, float)) and not isinstance(b, bool)

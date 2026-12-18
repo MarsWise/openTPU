@@ -19,6 +19,7 @@ UNARY = {
     "exp": lambda x: ol.exp2(x * 1.4426950408889634),       # e^x = 2^(x log2 e)
     "elu": lambda x: ol.maximum(x, 0.0) + ol.exp2(ol.minimum(x, 0.0) * 1.4426950408889634) - 1.0,
     "log": lambda x: ol.log2(x) * 0.6931471805599453,       # ln x = log2(x) ln 2
+    "rsqrt": lambda x: ol.rsqrt(x),
 }
 BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
           "div": lambda a, b: a * ol.recip(b)}
@@ -332,4 +333,17 @@ def softmax_rows(x, y, M: int, N: int):
         mx = ol.max(v, axis=1)
         v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
         v.set(v * ol.recip(ol.sum(v, axis=1))[:, None])
+        ol.store(y[m0:m0 + n, :], v)
+
+
+@ol.jit
+def clamp(x, y, M: int, N: int, lo: float, hi: float):
+    """y = min(max(x, lo), hi) row by row."""
+    R = rows_a_tile(N, 2)
+    t = ol.empty([R, N])
+    for m0 in range(0, M, R):
+        n = min(R, M - m0)
+        v = t[0:n, :]
+        ol.load(x[m0:m0 + n, :], out=v)
+        v.set(ol.minimum(ol.maximum(v, lo), hi))
         ol.store(y[m0:m0 + n, :], v)
