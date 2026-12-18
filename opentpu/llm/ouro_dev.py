@@ -80,7 +80,8 @@ class Spec(Q3.Spec):
                     ffn=c["intermediate_size"], vocab=c["vocab_size"], eps=c["rms_norm_eps"],
                     theta=float(c.get("rope_theta", 1e4)), tied=bool(c.get("tie_word_embeddings")),
                     bos=c.get("bos_token_id", 1), eos=tuple(eos) if isinstance(eos, list) else (eos,),
-                    qk_norm=False, steps=int(c.get("num_loops", 1)), sandwich=False)
+                    qk_norm=False, steps=int(c.get("num_loops", 1)), sandwich=False,
+                    embed="int8")   # (the 166K x 3072 table in fp32 is 1.9 GB: the 3B image did not fit 4 GB)
 
     def image(self, cfg, cap: int, batch: int = 1, rows: int = 1, wformat: str = "int8",
               head_format=None, lookup: bool = False, embed_host=None, formats=None,
