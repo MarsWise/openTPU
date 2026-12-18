@@ -25,6 +25,7 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | Tacit-1.7B, Qwen3-Coder-30B-A3B, MiniCPM5-15B-A2.5B | PARTIAL (PHYS) | greedy tokens = fp32, one prompt row under the cos threshold (BOS row 0.9864 / 0.8435; 0.9278) |
 | Nanbeige 4.3 3B | DONE (PHYS, strict FPGA-native, ECC 0/0) | int8 with an int8 embedding table: cos 0.9883-0.9996, next token = fp32, 2.04 tok/s (2026-12-18) |
 | Whisper large-v3-turbo | PARTIAL (PHYS, ECC 0/0) | transcript = fp32 (17/17), 100% of MACs on the card, encoder 120 s; encoder cos 0.977 over the speech rows (< 0.98; bf16 on the host 0.989), argmax on the host |
+| LFM3-Omni-2B text-to-speech, end to end | DONE (PHYS, strict FPGA-native, ECC 0/0, 2026-12-18) | tools/lfm3_omni_speech.py: backbone + depth decoder + Liquid Codec on the card; Whisper hears the prompt word for word; 3.36 s of speech in 21.7 s |
 | Liquid Codec (LFM3-Omni speech out) | DONE (PHYS, strict FPGA-native, ECC 0/0) | decode cos 0.99962 to fp32, log-mel 0.9883 to the recording, 11.1 s for 2 s audio |
 | Cactus Whistle, Mirage | BLOCKED | weights only; no reference implementation source |
 | Ivonar | PARTIAL | one Mamba step vs their RecurrentMixer FRAMEWORK VERIFIED (random weights); checkpoint not loaded |
