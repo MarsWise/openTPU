@@ -69,6 +69,18 @@ def penalty_rows(hist, picks, V: int, p: float):
     return A, B
 
 
+class Recorder:
+    """A depth decoder that keeps each call's inputs and logits (the device's, to score them against fp32 after)."""
+
+    def __init__(self, depth):
+        self.depth, self.calls = depth, []
+
+    def __call__(self, h, codes, masked):
+        y = self.depth(h, codes, masked)
+        self.calls.append((h.clone(), codes.clone(), masked.clone(), y.detach().float().clone()))
+        return y
+
+
 def sample_frame(depth, h, order, hist, cfg, penalty: float) -> np.ndarray:
     """sample_audio_frame (greedy after the penalty): h [hidden] -> the 12 codes; depth(h [1, H], codes [1, 12] long,
     masked [1, 12] bool) -> logits [1, 12, V]. The penalty and the argmax are torch ops (the device's under
@@ -77,7 +89,7 @@ def sample_frame(depth, h, order, hist, cfg, penalty: float) -> np.ndarray:
     nb, V = cfg["num_codebooks"], cfg["codebook_size"]
     codes = torch.zeros((1, nb), dtype=torch.long)
     revealed = torch.zeros((1, nb), dtype=torch.bool)
-    hh = torch.as_tensor(np.asarray(h, np.float32))[None]
+    hh = torch.from_numpy(np.ascontiguousarray(h, np.float32))[None]     # (from_numpy: no torch op, a view)
     start = 0
     for n in cfg["maskgit_schedule"]:
         pick = order[start:start + n]
@@ -294,14 +306,14 @@ def main(argv=None) -> int:
         h = e.hidden()
         tf = codes_ref[:max(1, min(a.tf_frames, n_ref))]
         t0 = time.time()
-        codes_tf, hs_tf = loop(h, dev_step(e), depth_dev, cb, cfg, len(tf), a.seed, penalty, window, forced=tf)
+        rec = Recorder(depth_dev)
+        codes_tf, hs_tf = loop(h, dev_step(e), rec, cb, cfg, len(tf), a.seed, penalty, window, forced=tf)
         dt_tf = time.time() - t0
         hc = [cosine(x, y) for x, y in zip(hs_tf, hs_ref)]
         agree = float((codes_tf == codes_ref[:len(codes_tf)]).mean())
         check(min(hc) > 0.99, "backbone final-norm rows on the device close to fp32 (teacher forced)",
               f"cos min {min(hc):.4f} mean {np.mean(hc):.4f} over {len(hc)} rows")
-        check(agree >= 0.9, "depth decoder picks equal to fp32's (teacher forced, 12 codebooks a frame)",
-              f"{agree:.3f} of {codes_tf.size} codes; {dt_tf / len(codes_tf):.2f} s a frame")
+        tf_calls = rec.calls
         # 2. free running: the same engine from position 0 again
         e = engine()
         for t in ids:
@@ -312,8 +324,13 @@ def main(argv=None) -> int:
         n_dev = len(codes_dev) - int((codes_dev[-1] == cfg["audio_eos_code"]).any())
         same = next((i for i in range(min(len(codes_dev), len(codes_ref)))
                      if not np.array_equal(codes_dev[i], codes_ref[i])), min(len(codes_dev), len(codes_ref)))
-        wav = codec.decode(torch.as_tensor(codes_dev[:n_dev].T[None])).numpy()[0] if n_dev else np.zeros(0, np.float32)
+        wav = codec.decode(torch.from_numpy(np.ascontiguousarray(codes_dev[:n_dev].T[None]))).numpy()[0] if n_dev else np.zeros(0, np.float32)
     restore()
+    with torch.no_grad():                     # the depth decoder alone: fp32 on the device's own inputs of each call
+        dc = [cosine(y.numpy(), depth_ref(hh, cc, mm).float().numpy()) for hh, cc, mm, y in tf_calls]
+    check(min(dc) > 0.99, "depth decoder logits on the device close to fp32 on the same inputs (teacher forced)",
+          f"cos min {min(dc):.4f} mean {np.mean(dc):.4f} over {len(dc)} passes; picks equal to the fp32 loop's "
+          f"{agree:.3f} of {codes_tf.size} (greedy over 2017 codes: near ties flip); {dt_tf / len(codes_tf):.2f} s a frame")
     print(f"device: {n_dev} frames ({n_dev / 12.5:.2f} s of speech) in {dt:.1f} s; frames equal to fp32's before the "
           f"first difference {same}", flush=True)
     check(n_dev > 0 and n_dev < a.frames, "the device's speech ends with the end code", f"{n_dev} frames")
