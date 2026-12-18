@@ -42,6 +42,24 @@ REQUESTS = [
 EXPECT = {"route": "returns", "receipt": True, "urgency": 2, "domain": "code"}
 
 
+class _Once:
+    """One ExitStack entered by encode and again by the readout: held open across both, closed by the second exit."""
+
+    def __init__(self, st):
+        self.st, self.n = st, 0
+
+    def __enter__(self):
+        if self.n == 0:
+            self.st.__enter__()
+        self.n += 1
+        return self
+
+    def __exit__(self, *exc):
+        if self.n == 2:
+            self.st.__exit__(*exc)
+        return False
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("d3")
@@ -94,15 +112,17 @@ def main(argv=None) -> int:
             ids, zr = refs[qid]
             n = len(options(q)[0])
             t1 = time.time()
-            with TD.host_counter(cov):
-                z = d.logits(ids, n, TD.device_ops(runner, cov, min_elems=1))
+            ops = contextlib.ExitStack()        # (the counted region: the layers and the readout, not the input tables)
+            ops.enter_context(TD.host_counter(cov))
+            ops.enter_context(TD.device_ops(runner, cov, min_elems=1))
+            z = d.logits(ids, n, _Once(ops))
             ans[qid] = d.answer(q, z)
             c = float(np.dot(z[:n].double(), zr[:n].double()) / (z[:n].double().norm() * zr[:n].double().norm()))
             check(c > 0.99, f"{qid}: option logits close to fp32", f"cos {c:.5f}; {len(ids)} tokens, {time.time() - t1:.1f} s")
             pick = lambda x: x.get("choice", x.get("score", x.get("noul", 0) > 0.5))
             check(pick(ans[qid]) == pick(ref_ans[qid]), f"{qid}: same answer as fp32", json.dumps(ans[qid]))
             if qid in EXPECT:
-                print(f"   {qid}: {pick(ans[qid])} (README's example expects {EXPECT[qid]})", flush=True)
+                print(f"   {qid}: {pick(ans[qid])} (the answer one would expect: {EXPECT[qid]})", flush=True)
     dt = time.time() - t0
     print(f"{len(ans)} questions in {dt:.1f} s", flush=True)
     print(cov.report(), flush=True)

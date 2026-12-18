@@ -366,7 +366,7 @@ def host_counter(cov: Coverage):
 
     moves = {"reshape", "view", "transpose", "permute", "expand", "to", "contiguous", "clone",
              "__getitem__", "__setitem__", "split", "chunk", "stack", "cat", "size", "dim",
-             "flatten", "unflatten", "unsqueeze", "squeeze", "repeat", "expand_as", "view_as", "type",
+             "flatten", "unflatten", "unsqueeze", "squeeze", "repeat", "expand_as", "view_as", "type", "type_as",
              "float", "bfloat16", "half", "detach", "cpu", "zeros_like", "ones_like",
              "empty_like", "narrow", "select", "unbind", "masked_fill", "where", "copy_",
              "__get__", "numel", "shape", "item", "tolist", "__len__", "__eq__", "__ne__",
