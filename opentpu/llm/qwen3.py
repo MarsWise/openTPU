@@ -287,6 +287,9 @@ def load_weights(model_dir, mtp: bool = False) -> Weights:
                                                                           "gemma3_text"):
         from .gemma4 import load_weights as gemma4_weights
         return gemma4_weights(model_dir)
+    if cfg.exists() and json.loads(cfg.read_text()).get("model_type") == "granite":
+        from .llama import GraniteWeights                       # (the multipliers folded in)
+        return GraniteWeights(Weights(model_dir, mtp), model_dir)
     return Weights(model_dir, mtp)
 
 

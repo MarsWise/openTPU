@@ -30,7 +30,7 @@ from . import formats as FM
 from . import rope_parameters
 from .qwen3 import Spec
 
-MODEL_TYPES = ("llama", "smollm3", "phi3", "qwen2", "mistral")
+MODEL_TYPES = ("llama", "smollm3", "phi3", "qwen2", "mistral", "granite")
 
 
 def spec_from_hf(model_dir) -> Spec:
@@ -88,9 +88,62 @@ def spec_from_hf(model_dir) -> Spec:
     g = Path(model_dir) / "generation_config.json"
     if g.exists():
         eos = json.loads(g.read_text()).get("eos_token_id", eos)
+    tied, embed = c.get("tie_word_embeddings", False), "int8"
+    if mt == "granite":                 # (its multipliers folded into the weights: GraniteWeights; the head untied)
+        tied, embed = False, "f32"
     return Spec(hidden=H, layers=L, n_q=nq, n_kv=c["num_key_value_heads"], head_dim=d,
                 ffn=c["intermediate_size"], vocab=c["vocab_size"], eps=c["rms_norm_eps"],
-                theta=theta, tied=c.get("tie_word_embeddings", False),
+                theta=theta, tied=tied,
                 bos=c.get("bos_token_id"), eos=tuple(eos) if isinstance(eos, list) else (eos,),
-                qk_norm=False, rotary=0 if rotary == d else rotary, embed="int8",
+                qk_norm=False, rotary=0 if rotary == d else rotary, embed=embed,
                 mix=FM.mix_for(c), **extra)
+
+
+class GraniteWeights:
+    """IBM Granite 3 (model_type granite) as a Llama: its four multipliers folded into the weights, exactly
+    (transformers' GraniteModel: inputs_embeds * embedding_multiplier; attention scores * attention_multiplier in place
+    of 1 / sqrt(head_dim); each residual branch * residual_multiplier; logits / logits_scaling):
+      embed_tokens * embedding_multiplier; q_proj * attention_multiplier sqrt(head_dim) (no q / k norm: the score
+      scales with q); o_proj and down_proj * residual_multiplier; lm_head = (the tied) embed_tokens / logits_scaling."""
+
+    def __init__(self, W, model_dir):
+        c = json.loads((Path(model_dir) / "config.json").read_text())
+        d = c.get("head_dim") or c["hidden_size"] // c["num_attention_heads"]
+        self.W = W
+        self.em, self.rm = float(c["embedding_multiplier"]), float(c["residual_multiplier"])
+        self.qm, self.ls = float(c["attention_multiplier"]) * math.sqrt(d), float(c["logits_scaling"])
+        self.tied = c.get("tie_word_embeddings", True)
+        self.model_dir = getattr(W, "model_dir", Path(model_dir))
+
+    def __getitem__(self, k):
+        if k == "lm_head.weight":
+            src = "model.embed_tokens.weight" if self.tied or k not in self.W else k
+            return self.W[src] / self.ls
+        v = self.W[k]
+        if k == "model.embed_tokens.weight":
+            return v * self.em
+        if k.endswith("self_attn.q_proj.weight"):
+            return v * self.qm
+        if k.endswith(("self_attn.o_proj.weight", "mlp.down_proj.weight")):
+            return v * self.rm
+        return v
+
+    def __contains__(self, k):
+        return k == "lm_head.weight" or k in self.W
+
+    def __iter__(self):
+        yield from self.W
+        if "lm_head.weight" not in self.W:
+            yield "lm_head.weight"
+
+    def __len__(self):
+        return len(self.W) + ("lm_head.weight" not in self.W)
+
+    def keys(self):
+        return list(iter(self))
+
+    def get(self, k, default=None):
+        return self[k] if k in self else default
+
+    def __getattr__(self, name):
+        return getattr(self.W, name)
