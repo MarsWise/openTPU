@@ -73,7 +73,8 @@ def run_on_board(board, comp, img, out: str = "y", base: int = 0):
     prof["read"] += t4 - t3
     prof["n"] += 1
     prof["write_b"] += top
-    return collect(comp, [dram], [None], st).outputs[out], st
+    o = collect(comp, [dram], [None], st).outputs
+    return ({k: o[k] for k in out} if isinstance(out, tuple) else o[out]), st
 
 
 class Runner:
@@ -245,8 +246,10 @@ class Runner:
 
     MIN_CALL_BYTES = 64 << 20   # DRAM kept for a call's data and program (half a small DRAM)
 
-    def run(self, kernel, out: str = "y", **args) -> np.ndarray:
+    def run(self, kernel, out: str = "y", _also: tuple = (), **args):
+        """The kernel's output `out` (and, with _also, a dict of it and those outputs)."""
         from .runtime import Weight, compile_kernel, run
+        also = tuple(_also)
         limit = None
         if self.resident:
             args = {k: (self._resident_of(v) if isinstance(v, Weight) and v.shard is None else v)
@@ -274,17 +277,22 @@ class Runner:
         if n > cap:
             raise ProgramTooLong(kernel.__name__, n, cap)
         t0 = time.perf_counter()
+        if also:                    # several outputs: a dict by name
+            out = (out, *also)
+        pick = (lambda o: {k: o[k] for k in out}) if also else (lambda o: o[out])
         if self.board is None:
-            y = run(comp, imgs, "isa").outputs[out]
+            y = pick(run(comp, imgs, "isa").outputs)
         else:
             y, st = run_on_board(self.board, comp, imgs[0], out, self.base)
             self.cycles += int((st or {}).get("cycles") or 0)
             if self.check_isa:
-                z = run(comp, imgs, "isa").outputs[out]
-                if not np.array_equal(y.view(np.uint32), z.view(np.uint32)):
+                z = pick(run(comp, imgs, "isa").outputs)
+                cat = lambda o: np.concatenate([np.ravel(v) for v in o.values()]) if also else o
+                y_, z = cat(y), cat(z)
+                if not np.array_equal(y_.view(np.uint32), z.view(np.uint32)):
                     self.mismatch += 1
                     raise RuntimeError(f"{kernel.__name__}: card != ISA simulator "
-                                       f"(max |d| {float(np.abs(y - z).max())})")
+                                       f"(max |d| {float(np.abs(y_ - z).max())})")
         self.device_s += time.perf_counter() - t0
         self.stats["runs"] += 1
         return y
@@ -548,8 +556,8 @@ def lfm_causal_conv1d(runner: Runner, cov: Coverage):
     from .kernels import eltwise as E
 
     def fn(hidden_states, weight, bias=None, activation=None, **kwargs):
-        if activation is not None:
-            raise NotImplementedError("causal_conv1d_fn with an activation is not on the device")
+        if activation not in (None, "silu", "swish"):
+            raise NotImplementedError(f"causal_conv1d_fn with activation {activation!r} is not on the device")
         B, C, L = hidden_states.shape
         w = weight.detach().float().cpu().numpy()
         K = w.shape[-1]
@@ -572,6 +580,9 @@ def lfm_causal_conv1d(runner: Runner, cov: Coverage):
             if bias is not None:
                 acc = runner.rows(E.binary, {"a": acc}, C, {"b": bias.detach().float().cpu().numpy().copy()}, op="add", brow=True)
                 cov.delems["add"] += acc.size
+            if activation is not None:          # (Qwen3.5's Gated DeltaNet: SiLU after the conv)
+                acc = runner.rows(E.unary, {"x": acc}, C, fn="silu")
+                cov.delems["silu"] += acc.size
             outs.append(acc.T)
         return torch.from_numpy(np.ascontiguousarray(np.stack(outs))).to(hidden_states.dtype)
     return fn
@@ -594,6 +605,86 @@ def patch_lfm_causal_conv(runner: Runner, cov: Coverage):
         for m, f in saved:
             m.causal_conv1d_fn = f
     return restore
+
+
+class DeviceGatedDeltaNet:
+    """Replaces a Qwen3.5 Gated DeltaNet layer's forward over a whole prompt without a cache (the d3 code-readout
+    encoder, opentpu/d3.py: every layer runs over all the prompt's tokens before the next). Its projections are the
+    module's own nn.Linear (DeviceLinear under to_device), the causal depthwise conv + SiLU is lfm_causal_conv1d, the
+    recurrence is kernels/deltanet.gated_deltanet_seq (gates, L2 norms and the state's updates on the device; the state
+    in DRAM between token chunks) and the gated RMSNorm runs as torch ops (on the device under device_ops). transformers'
+    forward computes the same with the gates on the host and the chunked delta rule."""
+
+    def __init__(self, m, runner: Runner, cov: Coverage, name: str = ""):
+        self.m, self.runner, self.cov, self.name = m, runner, cov, name
+        self.conv = lfm_causal_conv1d(runner, cov)
+
+    def __call__(self, hidden_states, cache=None, attention_mask=None, **kwargs):
+        import torch
+        m = self.m
+        if cache is not None:
+            raise NotImplementedError("DeviceGatedDeltaNet runs a whole prompt without a cache")
+        if attention_mask is not None and not bool(attention_mask.all()):
+            raise NotImplementedError("DeviceGatedDeltaNet: a padded batch")
+        B, L, _ = hidden_states.shape
+        dk, dv, H, HK = m.head_k_dim, m.head_v_dim, m.num_v_heads, m.num_k_heads
+        mixed = m.in_proj_qkv(hidden_states)
+        z = m.in_proj_z(hidden_states).reshape(B, L, -1, dv)
+        b = m.in_proj_b(hidden_states)
+        a = m.in_proj_a(hidden_states)
+        mixed = self.conv(mixed.transpose(1, 2), m.conv1d.weight.squeeze(1), m.conv1d.bias,
+                          activation=m.activation).transpose(1, 2)
+        q, k, v = torch.split(mixed, [m.key_dim, m.key_dim, m.value_dim], dim=-1)
+        q, k = q.reshape(B, L, HK, dk), k.reshape(B, L, HK, dk)
+        if HK != H:                             # (a layout move: each key head serves H / HK value heads)
+            q, k = q.repeat_interleave(H // HK, dim=2), k.repeat_interleave(H // HK, dim=2)
+        v = v.reshape(B, L, H, dv)
+        f = lambda t: np.ascontiguousarray(t.detach().float().cpu().numpy())
+        Al, dtb = f(m.A_log), f(m.dt_bias)
+        out = np.empty((B, L, H, dv), np.float32)
+        for i in range(B):
+            out[i] = self._seq(f(q[i]), f(k[i]), f(v[i]), f(a[i]), f(b[i]), Al, dtb)
+        self.cov.add("device", "deltanet", 4 * B * L * H * dk * dv)
+        core = torch.from_numpy(out).to(hidden_states.dtype)
+        core = m.norm(core.reshape(-1, dv), z.reshape(-1, dv)).reshape(B, L, -1)
+        return m.out_proj(core)
+
+    def _seq(self, q, k, v, a, b, Al, dtb):
+        from .kernels.deltanet import gated_deltanet_seq
+        from .runtime import Input, Output
+        L, H, dk = q.shape
+        dv = v.shape[2]
+        state = np.zeros((H, dv, dk), np.float32)
+        out = np.empty((L, H, dv), np.float32)
+        steps = self.__dict__.setdefault("_steps", {})
+        step, t = steps.get((H, dk, dv), L), 0
+        while t < L:
+            n = min(step, L - t)
+            sl = slice(t, t + n)
+            try:
+                res = self.runner.run(gated_deltanet_seq, out="state_out", state=Input(state), q=Input(q[sl]),
+                                      k=Input(k[sl]), v=Input(v[sl]), a=Input(a[sl]), b=Input(b[sl]), A_log=Input(Al),
+                                      dt_bias=Input(dtb), state_out=Output((H, dv, dk)), y=Output((n, H, dv)),
+                                      _also=("y",))
+            except ProgramTooLong as e:
+                if n <= 1:
+                    raise
+                step = max(1, min(n - 1, int(n * e.cap * 0.9) // e.n))
+                steps[(H, dk, dv)] = step
+                continue
+            state, out[sl] = res["state_out"].reshape(H, dv, dk), res["y"].reshape(n, H, dv)
+            t += n
+        return out
+
+
+def patch_qwen35_deltanet(model, runner: Runner, cov: Coverage) -> int:
+    """Every Qwen3.5 Gated DeltaNet layer of `model` (its forward) as DeviceGatedDeltaNet; returns their number."""
+    n = 0
+    for name, m in model.named_modules():
+        if type(m).__name__ in ("Qwen3_5GatedDeltaNet", "Qwen3NextGatedDeltaNet"):
+            m.forward = DeviceGatedDeltaNet(m, runner, cov, name)
+            n += 1
+    return n
 
 
 class DeviceEmbedding:

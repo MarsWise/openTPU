@@ -91,3 +91,35 @@ def gated_deltanet_step(state, q, k, v, a, b, A_log, dt_bias, state_out, out, fu
         ol.store(state_out[h], St)
         St = St_next if fused or h + 1 == H else ol.load(state[h + 1])
     ol.store(out, o)
+
+
+@ol.jit
+def gated_deltanet_seq(state, q, k, v, a, b, A_log, dt_bias, state_out, y, fused=True):
+    """T tokens of a Gated DeltaNet layer's recurrence in one program (a prompt's tokens, layer by
+    layer: the d3 code-readout encoder, opentpu/d3.py), all heads: gated_deltanet_step per token,
+    the state carried in state_out.
+
+    state: Input [H, dv, dk] (the transposed states St before the first token; zeros at a prompt's
+    start); q, k: Input [T, H, dk]; v: Input [T, H, dv]; a, b: Input [T, H] (the gate
+    pre-activations); A_log, dt_bias: Input [H]. state_out: Output [H, dv, dk], the state after
+    the last token; y: Output [T, H, dv]. A longer prompt runs in token chunks, each chunk's
+    state_out the next one's state (torchdev.DeviceGatedDeltaNet)."""
+    T, H, dk = q.shape
+    dv = v.shape[2]
+    w = ol.empty((dv,))
+    Al, dtb = ol.load(A_log), ol.load(dt_bias)
+    for t in ol.static_range(T):
+        src = state if t == 0 else state_out
+        decay, beta = gates(ol.load(a[t]), ol.load(b[t]), Al, dtb)
+        qn = l2norm_rows(ol.load(q[t]), dk ** -0.5)
+        kn = l2norm_rows(ol.load(k[t]))
+        vt = ol.load(v[t])
+        o = ol.empty((H, dv))
+        St = ol.load(src[0])
+        for h in ol.static_range(H):
+            nxt = (lambda h=h: ol.load(src[h + 1])) if h + 1 < H else None
+            St_next = head_step(St, kn[h], vt[h], qn[h], decay[h:h + 1], beta[h:h + 1], w, o[h],
+                                fused, nxt)
+            ol.store(state_out[h], St)
+            St = St_next if fused or h + 1 == H else ol.load(src[h + 1])
+        ol.store(y[t], o)
