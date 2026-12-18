@@ -107,6 +107,7 @@ class LiquidCodec:
             raise KeyError(f"codec tensors: missing {missing[:4]}, unexpected {extra[:4]}")
         self.m = m.float().eval()
         self.basis = torch.from_numpy(irfft_basis(self.n_fft, self.window.numpy()))
+        self.w2 = self.window.square()                         # (the window's square: a constant)
         self.bins = nf
 
     # -- FSQ ------------------------------------------------------------------------------------------
@@ -131,12 +132,15 @@ class LiquidCodec:
         return idx.transpose(1, 2)
 
     def dequantize(self, codes):
-        """codes [B, 12, T] -> [B, T, 48] FSQ latents in [-1, 1] (index arithmetic: a table lookup)."""
-        lv, basis = self._consts()
-        idx = codes.transpose(1, 2).unsqueeze(-1)
+        """codes [B, 12, T] -> [B, T, 48] FSQ latents in [-1, 1]: each code's four digits looked up in a table of
+        (d - L // 2) / (L // 2) (numpy on the host: a code -> value table lookup, like an embedding row's)."""
+        import torch
+        lv = np.asarray(self.levels)
+        basis = np.asarray([math.prod(self.levels[:i]) for i in range(len(self.levels))])
         hw = lv // 2
+        idx = np.asarray(codes.detach().cpu()).transpose(0, 2, 1)[..., None]
         z = ((idx // basis) % lv - hw) / hw
-        return z.reshape(*z.shape[:-2], -1).float()
+        return torch.from_numpy(z.reshape(*z.shape[:-2], -1).astype(np.float32))
 
     # -- encode / decode -------------------------------------------------------------------------------
     def features(self, audio):
@@ -167,9 +171,11 @@ class LiquidCodec:
     def spectrum(self, codes):
         """codes -> the decoder's [B, T * 6, 1282] (log magnitudes | phases)."""
         import torch.nn.functional as F
+        import torch
         m = self.m
         e = m.from_quantizer(m.project_out(self.dequantize(codes)))
-        e = F.interpolate(e.transpose(1, 2), e.shape[1] * self.stack, mode="nearest-exact").transpose(1, 2)
+        # nearest-exact x6 is each frame repeated 6 times (a layout copy, numpy on the host)
+        e = torch.from_numpy(np.repeat(e.detach().cpu().numpy(), self.stack, axis=1))
         h = m.decoder(inputs_embeds=e.contiguous(), use_cache=False).last_hidden_state
         return m.lin(h)
 
@@ -184,7 +190,7 @@ class LiquidCodec:
         B, F, N = frames.shape
         out = torch.zeros(B, (F - 1) * self.hop + N)
         env = torch.zeros((F - 1) * self.hop + N)
-        w2 = self.window.square()
+        w2 = self.w2
         for i in range(F):                                     # overlap-add (a layout sum: hop 320, 4 frames a sample)
             out[:, i * self.hop:i * self.hop + N] += frames[:, i]
             env[i * self.hop:i * self.hop + N] += w2

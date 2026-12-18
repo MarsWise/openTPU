@@ -43,7 +43,7 @@ def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
 def unary(x, y, M: int, N: int, fn: str):
     """y [M, N] = fn(x)."""
     f = UNARY[fn]
-    R = rows_a_tile(N, 1)
+    R = rows_a_tile(N, 3 if fn in ("elu",) else 1)     # (ELU's max / exp2 / min live together)
     t = ol.empty([R, N])
     for m0 in range(0, M, R):
         n = min(R, M - m0)
