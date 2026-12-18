@@ -106,3 +106,29 @@ def test_engine_rows_on_isa(tmp_path):
     assert _cos_rows(dev, ref).min() > 0.99
     with pytest.raises(ValueError):
         eng.step(5, x=np.zeros(7, np.float32))
+
+
+def test_engine_hidden_out_is_the_final_norm_row(tmp_path):
+    """lfm2.Spec.hidden_out: the step's final-norm row (Engine.hidden: LFM3-Omni's depth decoder input) against
+    transformers' native LFM3 text model's last_hidden_state; the logits as without it."""
+    import torch
+    from opentpu.isasim import board_config
+    from opentpu.llm.qwen3 import Engine
+    m, c, V = _tiny_vl(tmp_path)
+    spec = L3.Spec.from_hf(tmp_path)
+    W = V.STWeights(tmp_path / "model.safetensors")
+    ids = [5, 6, 7, 8, 9, 10]
+    with torch.no_grad():
+        want = m.model.language_model(input_ids=torch.tensor([ids])).last_hidden_state[0].numpy()
+    mk = lambda h: Engine(L3.device_spec(spec, hidden_out=h), L3.DeviceWeights(W, spec.prefix), cap=256,   # noqa: E731
+                          rows=1, cfg=board_config(DRAM_BYTES=1 << 26), resident=True)
+    e1, e0 = mk(True), mk(False)
+    hid, lg1, lg0 = [], [], []
+    for t in ids:
+        lg1.append(np.asarray(e1.step(t)).reshape(-1))
+        hid.append(e1.hidden())
+        lg0.append(np.asarray(e0.step(t)).reshape(-1))
+    assert _cos_rows(np.stack(hid), want).min() > 0.99
+    assert np.array_equal(np.stack(lg1), np.stack(lg0))
+    with pytest.raises(ValueError):
+        e0.hidden()

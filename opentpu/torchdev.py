@@ -29,7 +29,7 @@ class ProgramTooLong(RuntimeError):
         self.n, self.cap = n, cap
 
 
-def run_on_board(board, comp, img, out: str = "y"):
+def run_on_board(board, comp, img, out: str = "y", base: int = 0):
     """Run one compiled kernel on the card: its DRAM image (up to its last placed byte) at 0, the
     program above it, then the output read back. Returns (output, run stats)."""
     from . import quant as Q
@@ -51,7 +51,7 @@ def run_on_board(board, comp, img, out: str = "y"):
     prof = board.__dict__.setdefault("_otpu_prof", {"write": 0.0, "load": 0.0, "run": 0.0, "read": 0.0,
                                                       "n": 0, "write_b": 0, "read_b": 0})
     t0 = time.perf_counter()
-    board.write(0, img[:top].copy())
+    board.write(base, img[base:top].copy())       # (base: another image below, an Engine's: left as it is)
     t1 = time.perf_counter()
     board.load(top + PROG_GAP, comp.programs[0])
     t2 = time.perf_counter()
@@ -88,8 +88,10 @@ class Runner:
 
     def __init__(self, backend: str = "isa", cfg=None, dev: str = "/dev/xdma0",
                  check_isa: bool = False, resident: bool = True, cache_programs: bool = True,
-                 board=None):
+                 board=None, base: int = 0):
+        """base: the first DRAM byte the calls may use (an Engine's image and program area below it, shared card)."""
         self.backend, self.check_isa = backend, check_isa
+        self.base = int(base)
         self.board = None
         if backend == "board":
             from .host.board import Board, XdmaTransport, device_config
@@ -133,7 +135,7 @@ class Runner:
         sc = np.ascontiguousarray(sc).view(np.uint8).reshape(-1)
         saddr = (self._heap - sc.size) // ALIGN * ALIGN
         daddr = (saddr - q.size) // ALIGN * ALIGN
-        floor = min(self.MIN_CALL_BYTES, self.cfg.DRAM_BYTES // 2)
+        floor = self.base + min(self.MIN_CALL_BYTES, (self.cfg.DRAM_BYTES - self.base) // 2)
         if daddr < floor:
             raise MemoryError(f"resident weights: {self.weight_bytes + q.size + sc.size} bytes "
                               f"leave less than {floor} for a call's data")
@@ -183,7 +185,7 @@ class Runner:
         key = self._key(kernel, limit, args) if self.cache_programs else None
         hit = self._progs.get(key) if key is not None else None
         if hit is None or os.environ.get("OTPU_PROG_CACHE_CHECK") == "1":
-            comp, imgs = compile_kernel(kernel, self.cfg, _dram_limit=limit, **args)
+            comp, imgs = compile_kernel(kernel, self.cfg, _dram_limit=limit, _dram_base=self.base, **args)
             if hit is not None and [list(map(str, p)) for p in comp.programs] != hit[0]:
                 raise RuntimeError(f"{kernel.__name__}: the cached program differs from a fresh "
                                    "trace (a kernel that reads its inputs' data while tracing)")
@@ -192,7 +194,7 @@ class Runner:
                 self.stats["traced"] += 1
             return comp, imgs
         comp0 = hit[1]
-        dram, layout, _ = place(self.cfg, args, limit)
+        dram, layout, _ = place(self.cfg, args, limit, self.base)
         # the store records name the Output objects of the call that traced them: this call's
         new_of = {}
         for name, (a, _) in comp0.layout.params.items():
@@ -275,7 +277,7 @@ class Runner:
         if self.board is None:
             y = run(comp, imgs, "isa").outputs[out]
         else:
-            y, st = run_on_board(self.board, comp, imgs[0], out)
+            y, st = run_on_board(self.board, comp, imgs[0], out, self.base)
             self.cycles += int((st or {}).get("cycles") or 0)
             if self.check_isa:
                 z = run(comp, imgs, "isa").outputs[out]

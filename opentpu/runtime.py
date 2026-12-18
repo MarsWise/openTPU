@@ -87,10 +87,10 @@ def quantize_rows(a: np.ndarray, D: int, row: bool = False) -> tuple[np.ndarray,
 
 
 class _Dram:
-    def __init__(self, S: int, size: int, limit: int | None = None):
+    def __init__(self, S: int, size: int, limit: int | None = None, base: int = 0):
         self.size = size
         self.limit = size if limit is None else min(size, limit)
-        self.next = 0
+        self.next = base                # (the first byte a call may place at: another image below it)
         self.images = [np.zeros(size, dtype=np.uint8) for _ in range(S)]
 
     def alloc(self, nbytes: int) -> int:
@@ -111,11 +111,11 @@ class Layout:
     params: dict = field(default_factory=dict)       # name -> (host arg, placement info)
 
 
-def place(cfg: Config, args: dict, limit: int | None = None) -> tuple[_Dram, Layout, list]:
+def place(cfg: Config, args: dict, limit: int | None = None, base: int = 0) -> tuple[_Dram, Layout, list]:
     """Lay out host args in DRAM (below `limit`: resident weights above it). Returns images,
     layout and per-slice bound kernel arguments."""
     S, D = cfg.S, cfg.D
-    dram = _Dram(S, cfg.DRAM_BYTES, limit)
+    dram = _Dram(S, cfg.DRAM_BYTES, limit, base)
     layout = Layout()
     bound = [dict() for _ in range(S)]
     for name, a in args.items():
@@ -213,7 +213,7 @@ def _tensor(addr: int, shape, host) -> Tensor:
     return Tensor(Affine(addr), shape, tuple(reversed(strides)), host, Affine(0))
 
 
-def compile_kernel(kernel: Kernel, cfg: Config, _dram_limit: int | None = None, **args):
+def compile_kernel(kernel: Kernel, cfg: Config, _dram_limit: int | None = None, _dram_base: int = 0, **args):
     """Place the args (below _dram_limit when resident weights sit above it), trace each
     slice's program: (Compiled, the DRAM images)."""
     sig = inspect.signature(kernel.fn)
@@ -221,7 +221,7 @@ def compile_kernel(kernel: Kernel, cfg: Config, _dram_limit: int | None = None, 
                if p not in args and v.default is inspect.Parameter.empty]
     if missing:
         raise TypeError(f"{kernel.__name__}: missing arguments {missing}")
-    dram, layout, bound = place(cfg, args, _dram_limit)
+    dram, layout, bound = place(cfg, args, _dram_limit, _dram_base)
     programs, stores = [], []
     for s in range(cfg.S):
         b = kernel.trace(cfg, s, bound[s])

@@ -223,8 +223,9 @@ class DevSpec(L2.Spec):
                     eos=self.eos, prefix=self.prefix)
 
 
-def device_spec(spec: Spec) -> DevSpec:
-    """The device's spec of an LFM3 model (lfm2's, with LFM3's kinds)."""
+def device_spec(spec: Spec, hidden_out: bool = False) -> DevSpec:
+    """The device's spec of an LFM3 model (lfm2's, with LFM3's kinds); hidden_out: the final norm's row too
+    (Engine.hidden: LFM3-Omni's depth decoder reads it)."""
     if not spec.sandwich:
         raise ValueError("LFM3 without sandwich norms is not supported")
     return DevSpec(hidden=spec.hidden,
@@ -234,7 +235,7 @@ def device_spec(spec: Spec) -> DevSpec:
                    theta=spec.rope.get(FULL, (1e6, 1.0))[0], tied=spec.tied, bos=spec.bos,
                    eos=spec.eos, akinds=spec.kinds, window=spec.window,
                    rope3=tuple((k, t, f) for k, (t, f) in spec.rope.items()),
-                   prefix=spec.prefix)
+                   prefix=spec.prefix, hidden_out=hidden_out)
 
 
 class DeviceWeights:

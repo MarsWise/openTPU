@@ -96,6 +96,8 @@ class Spec:
     rotary: int = 0         # RoPE on the first `rotary` dimensions of each head, their own
                             # frequencies (Hugging Face's partial_rotary_factor: Ling 2.0);
                             # 0: the whole head
+    hidden_out: bool = False    # the final norm's output row also stored (Image.io["hout"], Engine.hidden): a head
+    #                             of its own reads it (LFM3-Omni's depth decoder)
     gated: bool = False     # the attention's output times sigmoid(out_gate x), elementwise
                             # (self_attn.out_gate.weight [n_q d, H]: MiniCPM5-MoE's q_proj
                             # gate half; one slice)
@@ -490,6 +492,8 @@ class Image(EmbedHost):
         R = rows
         self.io = {"x": b.alloc(4 * H * R), "cos": b.alloc(2 * d * R), "sin": b.alloc(2 * d * R),
                    "gf": b.alloc(4 * H), "logits": b.alloc(4 * spec.vocab * R)}
+        if getattr(spec, "hidden_out", False):
+            self.io["hout"] = b.alloc(4 * H * R)
         from .prefill import tile_scratch   # a tiled run's attention outputs, a part at a time
         if tile_scratch(spec, layer_runs=False):    # (tiled.py; a dense image's)
             self.io["o"] = b.alloc(4 * cfg.act_rows * self.nq_loc * d)
@@ -882,6 +886,7 @@ class Image(EmbedHost):
             x=_tdesc(self.io["x"], (1, H)), cos=_tdesc(self.io["cos"], (spec.rope_dim // 2,)),
             sin=_tdesc(self.io["sin"], (spec.rope_dim // 2,)), g_final=_tdesc(self.io["gf"], (H,)),
             logits=_tdesc(self.io["logits"], (1, spec.vocab)),
+            hout=_tdesc(self.io["hout"], (1, H)) if "hout" in self.io else None,
             xr=_tdesc(self.io["x"], (self.rows, H)),
             cosr=_tdesc(self.io["cos"], (self.rows, spec.rope_dim // 2)),
             sinr=_tdesc(self.io["sin"], (self.rows, spec.rope_dim // 2)),

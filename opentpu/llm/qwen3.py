@@ -2025,7 +2025,10 @@ def _lm_head(x, m, spec):
         ol.store(split, x)
         return
     sid = ol.program_id()
-    xs = ol.quantize(rmsnorm(x, ol.load(m.g_final), spec.eps))
+    xn = rmsnorm(x, ol.load(m.g_final), spec.eps)
+    if getattr(m, "hout", None) is not None:        # (the final norm's row for a head of the host's: Engine.hidden)
+        ol.store(m.hout, xn)
+    xs = ol.quantize(xn)
     chunk = min(HEAD_CHUNK, ol.tmem_words() // 8)
     sink = getattr(m, "lm_sink", None)
     for c0 in range(0, m.v_loc, chunk):
@@ -2990,6 +2993,13 @@ class Engine:
         self.steer_key = (ST.profile_hash(self._steer_vec) + ":" + w.tobytes().hex()) if on \
             else None
         return self.steer_key
+
+    def hidden(self) -> np.ndarray:
+        """The last step's final-norm row [hidden] (fp32), for a spec with hidden_out (lfm2.Spec)."""
+        a = self.image.io.get("hout")
+        if a is None:
+            raise ValueError("hidden(): the image has no hidden_out row (Spec.hidden_out)")
+        return self.backend.read(0, a, 4 * self.spec.hidden).view(np.float32).copy()
 
     def step(self, token: int, on_start=None, sink=None, x=None) -> np.ndarray:
         """Feed one token at the next position; returns the logits [vocab] for the next one.
