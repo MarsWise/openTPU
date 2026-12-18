@@ -18,6 +18,7 @@ UNARY = {
     "quick_gelu": lambda x: x * lib.sigmoid(x * 1.702),     # (CLIP's)
     "exp": lambda x: ol.exp2(x * 1.4426950408889634),       # e^x = 2^(x log2 e)
     "elu": lambda x: ol.maximum(x, 0.0) + ol.exp2(ol.minimum(x, 0.0) * 1.4426950408889634) - 1.0,
+    "log": lambda x: ol.log2(x) * 0.6931471805599453,       # ln x = log2(x) ln 2
 }
 BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
           "div": lambda a, b: a * ol.recip(b)}
@@ -295,3 +296,40 @@ def topk_rows(x, io, y, M: int, N: int, K: int):
             ol.store(y[m * K + k:m * K + k + 1, :], p)
             hit = ol.equal(iov, p[1:2][:, None])          # 1 at the picked column
             t.set(t * (hit * -1.0 + 1.0) + hit * -3.0e38)
+
+
+@ol.jit
+def reduce_rows(x, y, M: int, N: int, op: str):
+    """y [M, 1] = a reduction of each row of x [M, N]: "sum", "mean", "max" or "lse" (log-sum-exp, max-shifted)."""
+    R = rows_a_tile(N, 2)
+    t = ol.empty([R, N])
+    for m0 in range(0, M, R):
+        n = min(R, M - m0)
+        v = t[0:n, :]
+        ol.load(x[m0:m0 + n, :], out=v)
+        if op == "max":
+            r = ol.max(v, axis=1)
+        elif op == "lse":
+            mx = ol.max(v, axis=1)
+            v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
+            r = mx + ol.log2(ol.sum(v, axis=1)) * ol.LN2
+        else:
+            r = ol.sum(v, axis=1)
+            if op == "mean":
+                r = r * (1.0 / N)
+        ol.store(y[m0:m0 + n, :], r[:, None])
+
+
+@ol.jit
+def softmax_rows(x, y, M: int, N: int):
+    """y = softmax(x) over each row of x [M, N] (max-shifted)."""
+    R = rows_a_tile(N, 2)
+    t = ol.empty([R, N])
+    for m0 in range(0, M, R):
+        n = min(R, M - m0)
+        v = t[0:n, :]
+        ol.load(x[m0:m0 + n, :], out=v)
+        mx = ol.max(v, axis=1)
+        v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
+        v.set(v * ol.recip(ol.sum(v, axis=1))[:, None])
+        ol.store(y[m0:m0 + n, :], v)

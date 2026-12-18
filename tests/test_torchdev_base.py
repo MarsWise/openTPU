@@ -39,3 +39,22 @@ def test_argmax_on_the_device_under_device_ops():
         a, b, c = torch.argmax(x, dim=-1), x.argmax(-1, keepdim=True), x.argmax()
     assert torch.equal(a, x.argmax(-1)) and int(a[3]) == 11 and b.shape == (70, 1) and int(c) == int(x.argmax())
     assert cov.delems["argmax"] == 2 * 70 * 3000        # (a and b; c is the host's)
+
+
+def test_reductions_softmax_log_on_the_device():
+    """sum / mean / amax / logsumexp / softmax over any one dim (moved last: a layout copy) and log, under device_ops:
+    the VPU's row reductions, against torch's."""
+    from opentpu import torchdev as TD
+    from opentpu.isasim import lean_config
+    r, cov = TD.Runner("isa", cfg=lean_config()), TD.Coverage()
+    torch.manual_seed(0)
+    x = torch.randn(3, 5, 4) * 3
+    fs = [lambda t: t.sum(-1), lambda t: t.mean(dim=-1, keepdim=True), lambda t: torch.amax(t, dim=1),
+          lambda t: torch.logsumexp(t, dim=-2, keepdim=True), lambda t: torch.softmax(t, dim=-1),
+          lambda t: torch.nn.functional.softmax(t, dim=1), lambda t: torch.log(t.abs() + 1)]
+    with TD.device_ops(r, cov, min_elems=1):
+        got = [f(x) for f in fs]
+    for g, f in zip(got, fs):
+        w = f(x)
+        assert g.shape == w.shape and float((g - w).abs().max()) < 1e-5
+    assert {"sum", "mean", "amax", "logsumexp", "softmax", "log"} <= set(cov.delems)

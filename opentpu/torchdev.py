@@ -1229,7 +1229,7 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                "__itruediv__"}
     tfn = bool(getattr(runner.cfg, "TFN", False))
     unary = {"silu": "silu", "sigmoid": "sigmoid", "tanh": "tanh", "relu": "relu",
-             "mish": "mish", "exp": "exp", "elu": "elu"}
+             "mish": "mish", "exp": "exp", "elu": "elu", "log": "log"}
     if tfn:
         unary.update(sin="sin", cos="cos", gelu="gelu")
 
@@ -1274,6 +1274,34 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                 N = a.shape[-1]
                 y = runner.rows(E.affine, {"x": a.reshape(-1, N).contiguous().numpy()}, N, a=-1.0, b=0.0)
                 return done(name, a, y, "neg")
+            if name in ("sum", "mean", "amax", "logsumexp", "softmax") and len(args) >= 1 and fp(args[0]) and \
+                    args[0].numel() >= min_elems and args[0].dim() >= 1:
+                a = args[0]
+                dim = kwargs.get("dim", args[1] if len(args) > 1 else None)
+                keep = bool(kwargs.get("keepdim", args[2] if len(args) > 2 and name != "softmax" else False))
+                extra = set(kwargs) - {"dim", "keepdim", "dtype", "_stacklevel"}
+                if isinstance(dim, (tuple, list)) and len(dim) == 1:
+                    dim = dim[0]
+                if isinstance(dim, int) and not extra and kwargs.get("dtype") in (None, torch.float32):
+                    d = dim % a.dim()
+                    # the reduced dimension last (a layout move when it is not), rows of it on the VPU
+                    x = a.movedim(d, -1).contiguous() if d != a.dim() - 1 else a.contiguous()
+                    N = x.shape[-1]
+                    if N > 16384:                   # (a row wider than a TMEM tile's: torch's)
+                        return func(*args, **kwargs)
+                    xm = x.reshape(-1, N).numpy()
+                    if name == "softmax":
+                        y = runner.rows(E.softmax_rows, {"x": xm}, N)
+                        cov.delems["softmax"] += y.size
+                        out = torch.from_numpy(y).reshape(x.shape)
+                        return out.movedim(-1, d) if d != a.dim() - 1 else out
+                    op = {"sum": "sum", "mean": "mean", "amax": "max", "logsumexp": "lse"}[name]
+                    y = runner.rows(E.reduce_rows, {"x": xm}, N, out_cols=1, op=op)
+                    cov.delems[name] += xm.size
+                    out = torch.from_numpy(y).reshape(x.shape[:-1])
+                    if keep:
+                        out = out.unsqueeze(d)
+                    return out
             if name == "argmax" and len(args) >= 1 and fp(args[0]) and args[0].numel() >= min_elems:
                 a = args[0]
                 dim = kwargs.get("dim", args[1] if len(args) > 1 else None)
