@@ -894,14 +894,17 @@ class DeviceAttention:
                                    kv=Input(np.zeros(A.kv_words(KVH, n, dv, D), np.float32)),
                                    H=H, KVH=KVH, Lq=r, Lk=n, dv=dv, scale=scale)
         except ProgramTooLong as e:
-            if r > 1:
-                steps[key] = max(1, min(r - 1, int(r * e.cap * 0.9) // e.n))
-                return self._run(q, k, v, H, KVH, dv, dp, scale)
+            # KV heads first (each with its H / KVH query heads, all the rows: the program shrinks by KVH and a long
+            # key run keeps many rows a call), then query-row chunks. (Rows first left Whisper's 1500 keys at one row
+            # and one head a run: 30,000 runs an encoder layer, 160 s of host round trips.)
             if KVH > 1:
                 G = H // KVH
                 return np.concatenate(
                     [self._run(q[:, g * G:(g + 1) * G], k[:, g:g + 1], v[:, g:g + 1], G, 1, dv, dp,
                                scale).reshape(r, G * dv) for g in range(KVH)], axis=1)
+            if r > 1:
+                steps[key] = max(1, min(r - 1, int(r * e.cap * 0.9) // e.n))
+                return self._run(q, k, v, H, KVH, dv, dp, scale)
             raise
 
 
