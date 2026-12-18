@@ -194,8 +194,18 @@ def main(argv=None) -> int:
         from transformers.modeling_outputs import BaseModelOutput
         ids = m.generate(encoder_outputs=BaseModelOutput(last_hidden_state=enc), **gen)[0].tolist()   # (the device's encoder output, once)
         t_gen = time.time() - t0
-    c = cosine(enc, enc_ref)
-    check(c > 0.98, "encoder output on the device close to fp32", f"cos {c:.5f}; {t_enc:.1f} s")
+    # The 30 s window past the speech is padding whose encoder rows drift even between fp32 and bf16 on the host
+    # (large-v3-turbo, a 4.7 s phrase: bf16 vs fp32 cos 0.968 over the window): the check is over the speech's rows
+    # (50 a second), the whole window printed.
+    n = min(enc.shape[1], int(np.ceil(len(audio) / 16000 * 50)) + 1)
+    c, cw = cosine(enc[:, :n], enc_ref[:, :n]), cosine(enc, enc_ref)
+    with torch.no_grad():
+        bref = WhisperForConditionalGeneration.from_pretrained(a.model, torch_dtype=torch.bfloat16).eval()
+        eb = bref.model.encoder(feat.bfloat16()).last_hidden_state.float()
+        del bref
+    cb, cbw = cosine(eb[:, :n], enc_ref[:, :n]), cosine(eb, enc_ref)
+    check(c > 0.98, "encoder output on the device close to fp32 over the speech's rows",
+          f"cos {c:.5f} over {n} rows (bf16 on the host: {cb:.5f}); whole window {cw:.5f} (bf16 {cbw:.5f}); {t_enc:.1f} s")
     text, text_ref = tok.decode(ids, skip_special_tokens=True), tok.decode(ids_ref, skip_special_tokens=True)
     agree = next((i for i, (x, y) in enumerate(zip(ids, ids_ref)) if x != y), min(len(ids), len(ids_ref)))
     print(f"transcript (device): {text!r}\ntranscript (fp32):   {text_ref!r}", flush=True)
