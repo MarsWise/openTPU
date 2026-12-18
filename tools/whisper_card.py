@@ -121,7 +121,8 @@ def main(argv=None) -> int:
         enc = m.model.encoder(feat).last_hidden_state
         t_enc = time.time() - t0
         t0 = time.time()
-        ids = m.generate(feat, **gen)[0].tolist()
+        from transformers.modeling_outputs import BaseModelOutput
+        ids = m.generate(encoder_outputs=BaseModelOutput(last_hidden_state=enc), **gen)[0].tolist()   # (the device's encoder output, once)
         t_gen = time.time() - t0
     c = cosine(enc, enc_ref)
     check(c > 0.98, "encoder output on the device close to fp32", f"cos {c:.5f}; {t_enc:.1f} s")
