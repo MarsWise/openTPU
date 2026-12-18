@@ -38,4 +38,4 @@ def test_argmax_on_the_device_under_device_ops():
     with TD.device_ops(r, cov, min_elems=1):
         a, b, c = torch.argmax(x, dim=-1), x.argmax(-1, keepdim=True), x.argmax()
     assert torch.equal(a, x.argmax(-1)) and int(a[3]) == 11 and b.shape == (70, 1) and int(c) == int(x.argmax())
-    assert cov.delems["argmax"] == 70 * 3000
+    assert cov.delems["argmax"] == 2 * 70 * 3000        # (a and b; c is the host's)
