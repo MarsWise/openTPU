@@ -60,6 +60,9 @@ def main(argv=None) -> int:
     ap.add_argument("--profile-layers", type=int, default=0,
                     help="timing only: the encoder's first N layers on the device under cProfile, the Runner's "
                          "compile / device / bytes split and the top host functions; no checks")
+    ap.add_argument("--error-layers", type=int, default=0,
+                    help="accuracy only: every encoder layer up to N fed the fp32 model's own input, the device's "
+                         "output and its parts (norms, attention, MLP) against an fp32 copy; no checks")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args(argv)
@@ -117,6 +120,37 @@ def main(argv=None) -> int:
     for layer in m.model.encoder.layers:
         layer.register_forward_hook(progress)
     print(f"{moved} modules on the device (weights {'int8 hi + lo' if a.wsplit else 'int8'})", flush=True)
+    if a.error_layers:
+        mref = WhisperForConditionalGeneration.from_pretrained(a.model, torch_dtype=torch.float32).eval()
+        parts = ("self_attn_layer_norm", "self_attn", "final_layer_norm", "fc1", "fc2")
+        got, want = {}, {}
+
+        def keep(store, name):
+            def hook(mod, inp, out):
+                store[name] = (out[0] if isinstance(out, tuple) else out).detach().float().clone()
+            return hook
+        for i in range(a.error_layers):
+            for pn in parts:
+                getattr(m.model.encoder.layers[i], pn).register_forward_hook(keep(got, (i, pn)))
+                getattr(mref.model.encoder.layers[i], pn).register_forward_hook(keep(want, (i, pn)))
+        er = mref.model.encoder
+        with torch.no_grad():
+            x = torch.nn.functional.gelu(er.conv2(torch.nn.functional.gelu(er.conv1(feat)))).permute(0, 2, 1) \
+                + er.embed_positions.weight[:1500]
+        for i in range(a.error_layers):
+            with torch.no_grad():
+                yr = er.layers[i](x, None)
+                yr = yr[0] if isinstance(yr, tuple) else yr
+            with contextlib.ExitStack() as st, torch.no_grad():
+                st.enter_context(TD.host_counter(cov))
+                st.enter_context(TD.device_ops(runner, cov, min_elems=1))
+                yd = m.model.encoder.layers[i](x, None)
+                yd = yd[0] if isinstance(yd, tuple) else yd
+            line = " ".join(f"{pn} {cosine(got[i, pn].numpy(), want[i, pn].numpy()):.5f}" for pn in parts)
+            print(f"layer {i}: out {cosine(yd.numpy(), yr.numpy()):.5f} (|x| max {float(x.abs().max()):.0f}); {line}",
+                  flush=True)
+            x = yr
+        return 0
     if a.profile_layers:
         import cProfile
         import pstats
