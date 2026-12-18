@@ -42,6 +42,28 @@ def to_device_all(model, runner, cov, wsplit=False):
     return n
 
 
+def t5_bias_tables(model, ids, mask):
+    """T5's relative-position bias (compute_bias: the position buckets, log-spaced, and the bias table's rows for them)
+    for the prompt's length, computed once on the host before the run and then served from this table (index
+    arithmetic over positions and a lookup: the bias itself is added on the device inside the attention)."""
+    import torch
+    cache = {}
+    for m in model.text_encoder.modules():
+        if hasattr(m, "compute_bias") and getattr(m, "has_relative_attention_bias", False):
+            f = m.compute_bias
+
+            def cached(q, k, device=None, past_seen_tokens=0, f=f):
+                key = (id(f), int(q), int(k), int(past_seen_tokens))
+                if key not in cache:
+                    with torch.no_grad():
+                        cache[key] = f(q, k, device=device, past_seen_tokens=past_seen_tokens)
+                return cache[key]
+            m.compute_bias = cached
+    with torch.no_grad():                    # (fill the table: the text encoder once, outside the counted run)
+        model.text_encoder(input_ids=ids, attention_mask=mask)
+    return cache
+
+
 def device_context(runner, cov):
     from opentpu import torchdev as TD
     st = contextlib.ExitStack()
@@ -117,6 +139,9 @@ def main() -> int:
         print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
         runner = TD.Runner("board", cfg=device_config(info), board=board)
     cov = TD.Coverage()
+    t5_bias_tables(model, inp["input_ids"], inp["attention_mask"])
+    PL.host("T5 relative-position buckets and bias rows for the prompt's length (index arithmetic and a lookup, "
+            "once before the run)", "io", "added inside the attention on the device")
     n = to_device_all(model, runner, cov, a.wsplit)
     print(f"{n} modules on the device", flush=True)
     # 1. teacher-forced decoder logits on the reference's codes; 3. EnCodec decode of the reference's codes

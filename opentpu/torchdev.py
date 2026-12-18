@@ -348,7 +348,8 @@ def host_counter(cov: Coverage):
              "__get__", "numel", "shape", "item", "tolist", "__len__", "__eq__", "__ne__",
              "__lt__", "__gt__", "__le__", "__ge__", "__bool__", "__and__", "__or__",
              "__invert__", "arange", "full", "zeros", "ones", "empty", "tensor", "from_numpy",
-             "cumsum", "sum_bool", "long", "bool", "int", "argmax", "max", "min"}
+             "cumsum", "sum_bool", "long", "bool", "int", "argmax", "max", "min", "concatenate",
+             "concat", "pad"}             # (pad: constant / reflect / replicate padding, a layout copy)
 
     class Count(TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
@@ -384,7 +385,7 @@ def host_counter(cov: Coverage):
                         kwargs.get("training", args[2] if len(args) > 2 else False)) or name == "dropout" and \
                         float(kwargs.get("p", args[1] if len(args) > 1 else 0.5)) == 0.0:
                     return out                      # (dropout outside training: the input, a move)
-                if name in ("embedding", "embedding_bag") and isinstance(out, torch.Tensor):
+                if name in ("embedding", "embedding_bag", "index_select", "gather") and isinstance(out, torch.Tensor):
                     cov.lookups[name] += out.numel()        # (a table's rows gathered: data movement)
                     return out
                 if isinstance(out, torch.Tensor) and out.is_floating_point() and out.numel() <= 4 and \
