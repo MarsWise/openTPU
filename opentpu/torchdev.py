@@ -349,7 +349,7 @@ def host_counter(cov: Coverage):
              "__lt__", "__gt__", "__le__", "__ge__", "__bool__", "__and__", "__or__",
              "__invert__", "arange", "full", "zeros", "ones", "empty", "tensor", "from_numpy",
              "cumsum", "sum_bool", "long", "bool", "int", "argmax", "max", "min", "concatenate",
-             "concat", "pad"}             # (pad: constant / reflect / replicate padding, a layout copy)
+             "concat", "pad", "movedim", "moveaxis", "swapaxes", "swapdims", "t"}   # (pad: a layout copy)
 
     class Count(TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
