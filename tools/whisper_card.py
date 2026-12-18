@@ -105,11 +105,19 @@ def main(argv=None) -> int:
     cov = TD.Coverage()
     moved = TD.to_device(m, runner, cov, rows=True, wsplit=a.wsplit, embeds=True)
     TD.hf_attention(m, TD.DeviceAttention(runner, cov, 1, 1))
+    tl = [time.time()]
+
+    def progress(mod, inp, out, i=[0]):                 # (one line a layer: where a slow run is)
+        i[0] += 1
+        print(f"   encoder layer {i[0]}: {time.time() - tl[0]:.1f} s", flush=True)
+        tl[0] = time.time()
+    for layer in m.model.encoder.layers:
+        layer.register_forward_hook(progress)
     print(f"{moved} modules on the device (weights {'int8 hi + lo' if a.wsplit else 'int8'})", flush=True)
     with contextlib.ExitStack() as st, torch.no_grad():
         st.enter_context(TD.host_counter(cov))
         st.enter_context(TD.device_ops(runner, cov, min_elems=1))
-        t0 = time.time()
+        t0 = tl[0] = time.time()
         enc = m.model.encoder(feat).last_hidden_state
         t_enc = time.time() - t0
         t0 = time.time()
