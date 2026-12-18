@@ -23,8 +23,8 @@ no model below is declared FPGA-native unless a card log with that audit block i
 | LFM3-VL-2B | DONE (PHYS, ECC 0/0, 2026-12-18) | tools/lfm3_vl_card.py: image rows cos 0.998, 75 prompt rows >= 0.9975 to the fp32 decoder, 32 / 32 greedy tokens = transformers fp32, 8.29 tok/s, strict FPGA-only, FPGA-NATIVE |
 | Ternary Bonsai 1.7B, Decider-2B, Ling-mini-2.0, Qwen3.5-35B-A3B | DONE (PHYS, ECC 0/0, 2026-12-17/18) | VERIFIED_RESULTS.csv; Bonsai 1.7B 13.63 tok/s with the TGSC GRQ layout (was 2.01); the two MoEs stream experts (0.02 - 0.10 tok/s) |
 | Tacit-1.7B, Qwen3-Coder-30B-A3B, MiniCPM5-15B-A2.5B | PARTIAL (PHYS) | greedy tokens = fp32, one prompt row under the cos threshold (BOS row 0.9864 / 0.8435; 0.9278) |
-| Nanbeige 4.3 3B | PARTIAL | int8 image 5.5 GB > 4 GB DRAM; fp4: cos to 0.948 and the next token differs; int8 attention + nvfp4 MLP queued |
-| Whisper large-v3-turbo | PARTIAL (PHYS, ECC 0/0) | transcript = fp32 (17/17 tokens), 100% of MACs on the card; encoder cos 0.937 (int8, < 0.98), argmax on the host; encoder 87 min (host-bound, profiling) |
+| Nanbeige 4.3 3B | DONE (PHYS, strict FPGA-native, ECC 0/0) | int8 with an int8 embedding table: cos 0.9883-0.9996, next token = fp32, 2.04 tok/s (2026-12-18) |
+| Whisper large-v3-turbo | PARTIAL (PHYS, ECC 0/0) | transcript = fp32 (17/17 tokens), 100% of MACs on the card; encoder cos 0.937 (int8, < 0.98), argmax on the host; encoder 188 s after the heads-first attention split (was 87 min) |
 | Liquid Codec (LFM3-Omni speech out) | DONE (PHYS, strict FPGA-native, ECC 0/0) | decode cos 0.99962 to fp32, log-mel 0.9883 to the recording, 11.1 s for 2 s audio |
 | Cactus Whistle, Mirage | BLOCKED | weights only; no reference implementation source |
 | Ivonar | PARTIAL | one Mamba step vs their RecurrentMixer FRAMEWORK VERIFIED (random weights); checkpoint not loaded |
