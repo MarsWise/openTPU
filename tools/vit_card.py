@@ -39,6 +39,10 @@ def placement_from(cov, PL) -> None:
         PL.device(f"{op} (device elementwise / norm, {n} elements)", 1)
     for op, n in cov.elems.items():
         PL.host(f"{op} ({n} elements)", "compute", "PyTorch on the host (elementwise / reduction)")
+    for op, n in getattr(cov, "lookups", {}).items():
+        PL.host(f"{op} ({n} values gathered)", "io", "a table's rows looked up on the host (data movement)")
+    for op, n in getattr(cov, "scalars", {}).items():
+        PL.host(f"{op} ({n} scalar values)", "control", "the loop's scalar bookkeeping on the host")
 
 
 def run_model(model, x, runner, cov, device_rows=True):

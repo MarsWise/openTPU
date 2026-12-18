@@ -299,6 +299,8 @@ class Coverage:
         self.calls = collections.Counter()
         self.elems = collections.Counter()      # host elementwise / reduction ops: outputs
         self.delems = collections.Counter()     # device elementwise / norm ops: outputs
+        self.lookups = collections.Counter()    # host table lookups (embedding rows gathered): outputs, data movement
+        self.scalars = collections.Counter()    # host scalar ops (at most 4 outputs: a loop's bookkeeping)
 
     def add(self, where: str, op: str, macs: int) -> None:
         self.macs[where, op] += int(macs)
@@ -316,6 +318,12 @@ class Coverage:
             top = ", ".join(f"{k} {v:,}" for k, v in self.delems.most_common(8))
             lines.append(f"device elementwise / norm outputs {sum(self.delems.values()):,} "
                          f"elements ({top})")
+        if self.lookups:
+            lines.append(f"host table lookups (data movement) {sum(self.lookups.values()):,} values "
+                         f"({', '.join(f'{k} {v:,}' for k, v in self.lookups.most_common(4))})")
+        if self.scalars:
+            lines.append(f"host scalar bookkeeping {sum(self.scalars.values()):,} values "
+                         f"({', '.join(f'{k} {v:,}' for k, v in self.scalars.most_common(4))})")
         if self.elems:
             top = ", ".join(f"{k} {v:,}" for k, v in self.elems.most_common(8))
             lines.append(f"host elementwise / norm / reduction outputs {sum(self.elems.values()):,}"
@@ -372,6 +380,17 @@ def host_counter(cov: Coverage):
                 pass
             out = func(*args, **kwargs)
             try:
+                if name in ("dropout", "dropout1d", "dropout2d", "alpha_dropout") and not (
+                        kwargs.get("training", args[2] if len(args) > 2 else False)) or name == "dropout" and \
+                        float(kwargs.get("p", args[1] if len(args) > 1 else 0.5)) == 0.0:
+                    return out                      # (dropout outside training: the input, a move)
+                if name in ("embedding", "embedding_bag") and isinstance(out, torch.Tensor):
+                    cov.lookups[name] += out.numel()        # (a table's rows gathered: data movement)
+                    return out
+                if isinstance(out, torch.Tensor) and out.is_floating_point() and out.numel() <= 4 and \
+                        name not in moves:
+                    cov.scalars[name] += out.numel()        # (a loop's scalar bookkeeping: control)
+                    return out
                 if name not in moves and name not in ("matmul", "bmm", "mm", "__matmul__",
                                                       "linear", "scaled_dot_product_attention",
                                                       "einsum") \
