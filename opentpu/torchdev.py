@@ -1254,6 +1254,24 @@ def device_ops(runner: Runner, cov: Coverage, min_elems: int = 1024):
                 N = a.shape[-1]
                 y = runner.rows(E.affine, {"x": a.reshape(-1, N).contiguous().numpy()}, N, a=-1.0, b=0.0)
                 return done(name, a, y, "neg")
+            if name == "argmax" and len(args) >= 1 and fp(args[0]) and args[0].numel() >= min_elems:
+                a = args[0]
+                dim = kwargs.get("dim", args[1] if len(args) > 1 else None)
+                keep = bool(kwargs.get("keepdim", args[2] if len(args) > 2 else False))
+                if dim is not None and dim in (-1, a.dim() - 1) and a.shape[-1] < (1 << 24):
+                    # the greedy pick on the device (resident.argmax_rows_k: VOP ARGMAX a row; the first maximum, as
+                    # torch's): the host reads two words a row, not the row
+                    from .resident import argmax_rows_k
+                    from .runtime import Input, Output
+                    N = a.shape[-1]
+                    x = a.reshape(-1, N).contiguous().numpy()
+                    M = x.shape[0]
+                    y = np.concatenate([runner.run(argmax_rows_k, x=Input(x[i:i + 64]), y=Output((min(64, M - i), 2)),
+                                                   rows=tuple(range(min(64, M - i))))
+                                        for i in range(0, M, 64)])
+                    cov.delems["argmax"] += M * N
+                    idx = torch.from_numpy(y[:, 1].astype(np.int64)).reshape(a.shape[:-1])
+                    return idx.unsqueeze(-1) if keep else idx
             op = ops.get(name)
             if op is not None and len(args) == 2 and not kwargs:
                 a, b = args

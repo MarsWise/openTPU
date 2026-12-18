@@ -13,8 +13,9 @@ read, never imported or run: no trust_remote_code), written here for one prompt:
   The frames -> Liquid Codec (opentpu/liquid_codec.py) -> audio.
 On the device: the 1.73B LFM3 backbone (resident Engine, Spec.hidden_out: the final-norm row read back each step), the
 depth decoder (torchdev: depth_linear, the 3-layer bidirectional trunk, the 12 tied heads, the code embeddings as
-one-hot MXU products), the codec decoder (torchdev). Host: tokenizer and chat template, the frame's codebook-embedding
-row sum (a lookup), the MaskGIT order, the repetition penalty and the pick (so not FPGA-native under --strict-fpga).
+one-hot MXU products), the repetition penalty's arithmetic and the greedy pick (VOP ARGMAX), the codec decoder
+(torchdev). Host: tokenizer and chat template, the frame's codebook-embedding rows summed (a lookup), the MaskGIT order
+and the penalty's factor rows (index data).
 Checks against the same loop in fp32 on the host (transformers' native Lfm3Model / Lfm3 depth trunk with the
 checkpoint's tensors), teacher forced on the reference's frames: per step the backbone row's cosine and the depth
 decoder's pick agreement; free-running, the frames equal to the reference's before the first divergence; the
@@ -55,21 +56,25 @@ def prompt_ids(model_dir: str, text: str, start_id: int) -> list:
     return ids if ids[-1] == start_id else ids + [start_id]        # (generation_mode="audio")
 
 
-def penalize(logits: np.ndarray, hist, p: float) -> np.ndarray:
-    """transformers' RepetitionPenaltyLogitsProcessor on one codebook's logits: the codes seen get /p (positive) or *p."""
-    s = np.asarray(logits, np.float64).copy()
-    if hist:
-        ix = np.unique(np.asarray(list(hist)))
-        v = s[ix]
-        s[ix] = np.where(v < 0, v * p, v / p)
-    return s
+def penalty_rows(hist, picks, V: int, p: float):
+    """transformers' RepetitionPenaltyLogitsProcessor as two factor rows a codebook: the codes seen in its history get
+    x / p where x > 0 and x * p where x < 0, i.e. relu(x) * A + (x - relu(x)) * B; A, B built on the host from the
+    history's codes (index data, like a lookup), the arithmetic is torch's (on the device under torchdev.device_ops)."""
+    import torch
+    A, B = torch.ones((len(picks), V)), torch.ones((len(picks), V))
+    for r, i in enumerate(picks):
+        seen = sorted({int(c[i]) for c in hist})
+        if seen:
+            A[r, seen], B[r, seen] = 1.0 / p, p
+    return A, B
 
 
 def sample_frame(depth, h, order, hist, cfg, penalty: float) -> np.ndarray:
     """sample_audio_frame (greedy after the penalty): h [hidden] -> the 12 codes; depth(h [1, H], codes [1, 12] long,
-    masked [1, 12] bool) -> logits [1, 12, V]."""
+    masked [1, 12] bool) -> logits [1, 12, V]. The penalty and the argmax are torch ops (the device's under
+    device_ops: VOP ARGMAX)."""
     import torch
-    nb = cfg["num_codebooks"]
+    nb, V = cfg["num_codebooks"], cfg["codebook_size"]
     codes = torch.zeros((1, nb), dtype=torch.long)
     revealed = torch.zeros((1, nb), dtype=torch.bool)
     hh = torch.as_tensor(np.asarray(h, np.float32))[None]
@@ -78,9 +83,13 @@ def sample_frame(depth, h, order, hist, cfg, penalty: float) -> np.ndarray:
         pick = order[start:start + n]
         start += n
         with torch.no_grad():
-            lg = depth(hh, codes, ~revealed)[0].float().numpy()
-        for i in pick:
-            codes[0, i] = int(np.argmax(penalize(lg[i], [c[i] for c in hist], penalty)))
+            lg = depth(hh, codes, ~revealed)[0].float()[pick].contiguous()        # [n, V]
+            A, B = penalty_rows(hist, pick, V, penalty)
+            pos = torch.relu(lg)
+            sc = pos * A + (lg - pos) * B
+            got = torch.argmax(sc, dim=-1)
+        for j, i in enumerate(pick):
+            codes[0, i] = int(got[j])
         revealed[0, list(pick)] = True
     return codes[0].numpy()
 
@@ -192,7 +201,8 @@ def main(argv=None) -> int:
     gen = json.loads((Path(a.model) / "generation_config.json").read_text())
     penalty, window = float(gen.get("audio_repetition_penalty", 1.2)), int(gen.get("audio_repetition_window", 64))
     PL.host("tokenizer and chat template", "text")
-    PL.host("MaskGIT order, repetition penalty and greedy pick of each codebook", "pick", "host (sample_audio_frame)")
+    PL.host("MaskGIT order (seeded randperm) and the repetition penalty's factor rows from the codes seen", "io",
+            "index data; the penalty's arithmetic and the argmax run on the device")
     PL.host("a frame's 12 codebook-embedding rows summed (a table lookup)", "io", "the next step's input row")
     PL.host("fp32 reference loop, codec and Whisper (checks)", "check", "not part of the run")
     ids = prompt_ids(a.model, a.text, cfg["audio_start_token_id"])
