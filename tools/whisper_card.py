@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     PL.host("WAV read, resampling to 16 kHz, log-mel features (WhisperFeatureExtractor)", "io",
             "input preparation before the encoder")
     PL.host("tokenizer", "text")
-    PL.host("the greedy loop: argmax of the device's logits (transformers generate)", "pick", "host argmax")
+    PL.host("the greedy loop's bookkeeping (transformers generate; its argmax runs on the device: VOP ARGMAX)", "control")
     PL.host("fp32 reference model (a check)", "check", "not part of the run")
     fe = WhisperFeatureExtractor.from_pretrained(a.model)
     tok = WhisperTokenizer.from_pretrained(a.model)

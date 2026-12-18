@@ -154,7 +154,8 @@ def main() -> int:
         PL.ecc = e1
         check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
     placement_from(cov, PL)
-    PL.host("token loop, delay pattern, embedding lookups, guidance mix, greedy pick", "pick", "host (generate())")
+    PL.host("token loop, delay pattern, codebook-embedding lookups (transformers generate; the guidance mix and the argmax "
+            "run on the device)", "control")
     print(PL.report(), flush=True)
     ST.audit_print(PL, "MusicGen small (decoder, T5, EnCodec decode)", cycles=runner.cycles,
                    reference=f"HF fp32: teacher-forced cos min {min(tc):.4f}, EnCodec {ec:.5f}, greedy waveform {wav_cos:.5f}")
