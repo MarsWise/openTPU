@@ -85,6 +85,37 @@ def mhc_out_k(s, h, y, o, n: int, d: int, cpost: int = 4, cres: int = 8):
             ol.store(o[m0:m0 + nr, i * d:(i + 1) * d], a)
 
 
+def _mhc_gates_tile(v, n: int, iters: int) -> None:
+    """mhc_gates_k's work on a loaded tile v [rows, 2n + n*n], in place."""
+    r0 = 2 * n
+    g = v[:, 0:2 * n]
+    g.set(lib.sigmoid(g))
+    hp = v[:, n:2 * n]
+    hp.set(hp * 2.0)
+    k = v[:, r0:r0 + n * n]
+    k.set(k * ol.LOG2E)
+    for _ in range(iters):
+        for i in range(n):
+            row = v[:, r0 + i * n:r0 + (i + 1) * n]
+            mx = ol.max(row, axis=1)
+            lse = ol.log2(ol.sum(ol.exp2(row - mx[:, None]), axis=1)) + mx
+            row.set(row - lse[:, None])
+            del mx, lse
+        for j in range(n):
+            cols = [v[:, r0 + i * n + j:r0 + i * n + j + 1] for i in range(n)]
+            mx = cols[0] + 0.0
+            for c in cols[1:]:
+                mx.set(ol.maximum(mx, c))
+            acc = ol.exp2(cols[0] - mx)
+            for c in cols[1:]:
+                acc.set(acc + ol.exp2(c - mx))
+            lse = ol.log2(acc) + mx
+            for c in cols:
+                c.set(c - lse)
+            del mx, acc, lse
+    k.set(ol.exp2(k))
+
+
 @ol.jit
 def mhc_gates_k(z, n: int, iters: int = 20):
     """In place on z [M, 2n + n*n] (the lane projections' logits): columns 0..n-1 sigmoid
@@ -95,38 +126,25 @@ def mhc_gates_k(z, n: int, iters: int = 20):
     M, C = z.shape
     R = max(1, min(M, ol.current().cfg.act_rows))
     t = ol.empty([R, C])
-    r0 = 2 * n
     for m0 in range(0, M, R):
         nr = min(R, M - m0)
         v = t[0:nr, :]
         ol.load(z[m0:m0 + nr, :], out=v)
-        g = v[:, 0:2 * n]
-        g.set(lib.sigmoid(g))
-        hp = v[:, n:2 * n]
-        hp.set(hp * 2.0)
-        k = v[:, r0:r0 + n * n]
-        k.set(k * ol.LOG2E)
-        for _ in range(iters):
-            for i in range(n):
-                row = v[:, r0 + i * n:r0 + (i + 1) * n]
-                mx = ol.max(row, axis=1)
-                lse = ol.log2(ol.sum(ol.exp2(row - mx[:, None]), axis=1)) + mx
-                row.set(row - lse[:, None])
-                del mx, lse
-            for j in range(n):
-                cols = [v[:, r0 + i * n + j:r0 + i * n + j + 1] for i in range(n)]
-                mx = cols[0] + 0.0
-                for c in cols[1:]:
-                    mx.set(ol.maximum(mx, c))
-                acc = ol.exp2(cols[0] - mx)
-                for c in cols[1:]:
-                    acc.set(acc + ol.exp2(c - mx))
-                lse = ol.log2(acc) + mx
-                for c in cols:
-                    c.set(c - lse)
-                del mx, acc, lse
-        k.set(ol.exp2(k))
+        _mhc_gates_tile(v, n, iters)
         ol.store(z[m0:m0 + nr, :], v)
+
+
+@ol.jit
+def mhc_gates_xy(x, y, M: int, N: int, n: int, iters: int = 20):
+    """mhc_gates_k from x [M, N] into y (torchdev's Runner.rows form: Whistle's lanes)."""
+    R = max(1, min(M, ol.current().cfg.act_rows))
+    t = ol.empty([R, N])
+    for m0 in range(0, M, R):
+        nr = min(R, M - m0)
+        v = t[0:nr, :]
+        ol.load(x[m0:m0 + nr, :], out=v)
+        _mhc_gates_tile(v, n, iters)
+        ol.store(y[m0:m0 + nr, :], v)
 
 
 @ol.jit

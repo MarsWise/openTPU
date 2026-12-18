@@ -93,7 +93,7 @@ def main(argv=None) -> int:
 
     def attend(q, k, v, mask, scale):
         return att(mask, q.shape[0], q.shape[-1], q, k, v, heads=(q.shape[2], k.shape[2]), scale=scale)
-    dev = WH.build(cfg, W, attend=attend)
+    dev = WH.build(cfg, W, attend=attend, gates=WH.device_gates(runner, cov, cfg.lanes))
     moved = TD.to_device(dev, runner, cov, rows=True, wsplit=a.wsplit)
     print(f"{moved} modules on the device", flush=True)
     with contextlib.ExitStack() as st, torch.no_grad():

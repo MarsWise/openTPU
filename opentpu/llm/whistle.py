@@ -143,10 +143,11 @@ def hada_fold(g, n: int):
 
 
 # ---------------------------------------------------------------- the PyTorch model
-def build(cfg: Config, W: dict, attend=None):
+def build(cfg: Config, W: dict, attend=None, gates=None):
     """The model as torch modules with the checkpoint's tensors. attend(q [B, Lq, H, 64], k [B, Lk, KV, 64],
     v [B, Lk, KV, 64], mask bool [B, Lq, Lk], scale) -> [B, Lq, H * 64]: the attention (default torch's; torchdev's
-    DeviceAttention on the device)."""
+    DeviceAttention on the device). gates(z [..., 2n + n*n]) -> (h_pre, h_post, h_res [..., n, n]): the mHC gates and
+    Sinkhorn (default torch's; on the device one VPU kernel, needle3_graph.mhc_gates_xy)."""
     import torch
     import torch.nn as nn
     F = torch.nn.functional
@@ -305,13 +306,16 @@ def build(cfg: Config, W: dict, attend=None):
             for i, blk in enumerate(self.blocks):
                 nx = rms_unit(s.reshape(B, L, n * C))
                 z = self.proj[i](nx)
-                hpre = torch.sigmoid(z[..., :n])
-                hpost = 2 * torch.sigmoid(z[..., n:2 * n])
-                lg = z[..., 2 * n:].reshape(B, L, n, n)
-                for _ in range(20):                                          # Sinkhorn, log domain
-                    lg = lg - torch.logsumexp(lg, dim=-1, keepdim=True)
-                    lg = lg - torch.logsumexp(lg, dim=-2, keepdim=True)
-                hres = torch.exp(lg)
+                if gates is not None:
+                    hpre, hpost, hres = gates(z)
+                else:
+                    hpre = torch.sigmoid(z[..., :n])
+                    hpost = 2 * torch.sigmoid(z[..., n:2 * n])
+                    lg = z[..., 2 * n:].reshape(B, L, n, n)
+                    for _ in range(20):                                      # Sinkhorn, log domain
+                        lg = lg - torch.logsumexp(lg, dim=-1, keepdim=True)
+                        lg = lg - torch.logsumexp(lg, dim=-2, keepdim=True)
+                    hres = torch.exp(lg)
                 u = (hpre[..., None] * s).sum(dim=2)
                 y = blk(u, **per_block(i)) - u
                 s = (hres[..., None] * s[:, :, None, :, :]).sum(dim=3) + hpost[..., None] * y[:, :, None, :]
@@ -415,3 +419,19 @@ def build(cfg: Config, W: dict, attend=None):
                 ids.append(t)
             return ids[2:]
     return Whistle().eval()
+
+
+def device_gates(runner, cov, n: int = 4, iters: int = 20):
+    """The mHC gates on the device: z [..., 2n + n*n] -> (h_pre, h_post, h_res) by needle3_graph.mhc_gates_xy (sigmoids,
+    the 20 log-domain Sinkhorn iterations and the exp in one VPU program a block of rows)."""
+    import torch
+    from ..needle3_graph import mhc_gates_xy
+
+    def gates(z):
+        N = z.shape[-1]
+        x = z.detach().float().reshape(-1, N).contiguous().numpy()
+        y = runner.rows(mhc_gates_xy, {"x": x}, N, n=n, iters=iters)
+        cov.delems["mhc_gates"] += y.size
+        y = torch.from_numpy(y).reshape(z.shape)
+        return y[..., :n], y[..., n:2 * n], y[..., 2 * n:].reshape(*z.shape[:-1], n, n)
+    return gates
