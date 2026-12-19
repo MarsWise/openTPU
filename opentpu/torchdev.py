@@ -551,15 +551,50 @@ class DeviceConv2d:
         for xb in x.detach().float().cpu().numpy():
             _, H, W = xb.shape
             OH, OW, *_ = C.geometry(H, W, self.Cin, self.K, self.K, self.s, self.p, D)
-            kw = dict(wlo=self.wlo) if self.wlo is not None else {}
-            y = self.runner.run(C.conv2d, x=Input(C.pad_input(xb.transpose(1, 2, 0), self.K,
-                                                              self.K, self.s, self.p, D)),
-                                w=self.w, b=Input(self.b), y=Output((OH * OW, self.Cout)), H=H,
-                                W=W, Cin=self.Cin, Cout=self.Cout, KH=self.K, KW=self.K,
-                                stride=self.s, pad=self.p, act="none", **kw)
+            outs.append(self._image(xb.transpose(1, 2, 0), H, W, OH, OW))
             self.cov.add("device", "conv2d", OH * OW * self.Cout * self.Cin * self.K * self.K)
-            outs.append(y.reshape(OH, OW, self.Cout).transpose(2, 0, 1))
         return torch.from_numpy(np.ascontiguousarray(np.stack(outs))).to(dt)
+
+    def _image(self, xh, H, W, OH, OW):
+        """One NHWC image -> [Cout, OH, OW]. An input row wider than TMEM's largest tile (the FLUX.2 VAE's 256
+        channels x 256 pixels) runs in strips of output columns: each strip's input columns (with the K - 1 halo)
+        cut from the zero-padded image (a move), convolved with pad 0, the strips' outputs side by side."""
+        from .compiler import CompileError
+        from .kernels import conv as C
+        from .runtime import Input, Output
+        D, K, s, p = self.runner.cfg.D, self.K, self.s, self.p
+        kw = dict(wlo=self.wlo) if self.wlo is not None else {}
+        strip = self.__dict__.get("_strip")
+        if strip is None or strip >= OW:
+            try:
+                y = self.runner.run(C.conv2d, x=Input(C.pad_input(xh, K, K, s, p, D)), w=self.w,
+                                    b=Input(self.b), y=Output((OH * OW, self.Cout)), H=H, W=W, Cin=self.Cin,
+                                    Cout=self.Cout, KH=K, KW=K, stride=s, pad=p, act="none", **kw)
+                return y.reshape(OH, OW, self.Cout).transpose(2, 0, 1)
+            except CompileError as e:
+                if "TMEM exhausted" not in str(e) or OW < 2:
+                    raise
+                strip = self._strip = max(1, OW // 2)
+        xp = np.zeros((H + 2 * p, W + 2 * p, self.Cin), np.float32)
+        xp[p:p + H, p:p + W] = xh
+        out = np.empty((self.Cout, OH, OW), np.float32)
+        c0 = 0
+        while c0 < OW:
+            n = min(strip, OW - c0)
+            seg = np.ascontiguousarray(xp[:, c0 * s:(c0 + n - 1) * s + K])
+            Hs, Ws = seg.shape[:2]
+            try:
+                y = self.runner.run(C.conv2d, x=Input(C.pad_input(seg, K, K, s, 0, D)), w=self.w,
+                                    b=Input(self.b), y=Output((OH * n, self.Cout)), H=Hs, W=Ws, Cin=self.Cin,
+                                    Cout=self.Cout, KH=K, KW=K, stride=s, pad=0, act="none", **kw)
+            except CompileError as e:
+                if "TMEM exhausted" not in str(e) or n < 2:
+                    raise
+                strip = self._strip = max(1, n // 2)
+                continue
+            out[:, :, c0:c0 + n] = y.reshape(OH, n, self.Cout).transpose(2, 0, 1)
+            c0 += n
+        return out
 
 
 class DeviceDepthwiseConv2d:
