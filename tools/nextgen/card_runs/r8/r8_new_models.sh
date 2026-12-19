@@ -18,10 +18,10 @@
 # ECC 0 / 0); any ECC change during a model: NOT TRUSTED. No bitstream load, no rescan, no mode registers.
 set -u
 exec 9>/tmp/claude_run.lock
-flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
 R=$HOME/openTPU_BitNET; D=$HOME/llm_card
 cd "$R" || exit 1
-git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature \
+{ git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git merge -q --ff-only refs/remotes/claude/feature; } \
   || { echo "SYNC FAILED (host tree: $(git log --oneline -1))"; exit 1; }
 echo "== $(date +%H:%M:%S) $(git log --oneline -1 | cut -c1-90)"
 P=$HOME/hfref/bin/python; "$P" -c 'import tokenizers, numpy, safetensors' 2>/dev/null || P=$R/.venv/bin/python
