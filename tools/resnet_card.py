@@ -95,7 +95,8 @@ def main() -> int:
     if board is not None:
         e1 = memcal.ecc(board.t)
         PL.ecc = e1
-        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
     ST.audit_print(PL, "ResNet-18 (torchvision IMAGENET1K_V1)", cycles=dr.L.cycles,
                    reference=f"torch fp32 logits: top-1 {t1}/{n}, cosine min {np.min(cosl):.5f} (no ImageNet labels: not accuracy)")

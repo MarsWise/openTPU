@@ -32,20 +32,30 @@ def clean(ecc) -> bool:
     return ecc is not None and not any(any(x) for x in ecc)
 
 
+def acceptable(ecc) -> bool:
+    """memcal.acceptable: the run's ECC under OTPU_ECC_POLICY (default: no uncorrectable read)."""
+    from opentpu.host import memcal
+    return memcal.acceptable(ecc)
+
+
 def gate(calibrate, verify, tries: int = 3, log=print) -> dict:
-    """calibrate(i) -> description of the taps; verify() -> (ok, ecc, note). Calibrates, verifies,
-    again until a verify is ok and clean, at most `tries` times. Returns {"pass", "tries", "log"}."""
+    """calibrate(i) -> description of the taps; verify() -> (ok, ecc, note). Calibrates, verifies, again until a
+    verify is ok and clean, at most `tries` times. If none was clean: a pass when the last one is ok and its ECC
+    acceptable (memcal.acceptable: under the default policy no uncorrectable read -- the card keeps the last
+    calibration), else a fail. Returns {"pass", "tries", "log", "clean"}."""
     hist = []
     for i in range(1, tries + 1):
         desc = calibrate(i)
         ok, ecc, note = verify()
         good = ok and clean(ecc)
-        hist.append({"try": i, "taps": desc, "ecc": ecc, "ok": ok, "pass": good})
+        last = i == tries
+        fallback = last and ok and acceptable(ecc)
+        hist.append({"try": i, "taps": desc, "ecc": ecc, "ok": ok, "pass": good or fallback})
         log(f"   CALGATE try {i}: check ECC {ecc}{'' if ok else ' (the check run failed: ' + note + ')'}"
-            f" -> {'PASS' if good else 'again' if i < tries else 'FAIL'}")
-        if good:
-            return {"pass": True, "tries": i, "log": hist}
-    return {"pass": False, "tries": tries, "log": hist}
+            f" -> {'PASS' if good else 'PASS (corrected words only: accepted)' if fallback else 'again' if not last else 'FAIL'}")
+        if good or fallback:
+            return {"pass": True, "tries": i, "log": hist, "clean": good}
+    return {"pass": False, "tries": tries, "log": hist, "clean": False}
 
 
 def lanes(out: dict) -> str:

@@ -25,7 +25,7 @@ if sys.argv[1] == 'scrub': b.scrub(force=True)
 i = b.info()
 e = memcal.ecc(b.t)
 print('   ' + sys.argv[1] + ': build', hex(i.get('build_id') or 0), 'ECC', e, 'ECC_DED', bool(i['status'] & (1 << 9)), 'temp', i.get('temp_c'))
-sys.exit(1 if sys.argv[1] == 'after' and (any(any(x) for x in e) if isinstance(e, (list, tuple)) else bool(e)) else 0)" "$1"; }
+sys.exit(1 if sys.argv[1] == 'after' and e is not None and not memcal.acceptable(e) else 0)" "$1"; }
 PROMPTS=("Explain in three sentences how a DDR3 memory controller calibrates its read timing."
          "Write a Python function that returns the n-th Fibonacci number, with a short docstring."
          "List five differences between a CPU and a GPU.")

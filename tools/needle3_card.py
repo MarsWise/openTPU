@@ -249,7 +249,8 @@ def main() -> int:
                   f"equal up to {first} of {len(rt)}; reference {sp.Decode([t for t in rt if t not in (EOS, IM_END)])!r}")
         e1 = memcal.ecc(board.t)
         PL.ecc = e1
-        check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)", f"{e0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(e0, e1), _ECC_CHECK, f"{e0} -> {e1}")
     PL.device("graph programs (the whole T_max chain)", 1)
     print(PL.report(), flush=True)
     ST.audit_print(PL, "Needle 3", reference="greedy tokens vs the reference (CHECK lines above)")

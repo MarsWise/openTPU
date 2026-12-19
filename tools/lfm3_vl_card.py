@@ -258,7 +258,8 @@ def main(argv=None) -> int:
             from opentpu.host import memcal
             e1 = memcal.ecc(eng.backend.board.t)
             PL.ecc = e1
-            check(e1 == ecc0, "ECC counters unchanged over the run (else: not trusted)", f"{ecc0} -> {e1}")
+            from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+            check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     finally:
         close = getattr(getattr(eng, "backend", None), "close", None)
         if close is not None:

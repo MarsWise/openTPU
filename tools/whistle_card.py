@@ -121,7 +121,8 @@ def main(argv=None) -> int:
         from opentpu.host import memcal
         e1 = memcal.ecc(board.t)
         PL.ecc = e1
-        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
     ST.audit_print(PL, "Cactus Whistle (speech -> text)", cycles=runner.cycles,
                    reference=f"own PyTorch model fp32: encoder cos {c_enc:.5f}, logits {c_lg:.5f}, tokens {agree}")

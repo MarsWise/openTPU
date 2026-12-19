@@ -130,7 +130,8 @@ def main(argv=None) -> int:
     if board is not None:
         e1 = memcal.ecc(board.t)
         PL.ecc = e1
-        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
     ST.audit_print(PL, "d3-edge decisions (Qwen3.5-0.8B non-causal + code readout)", cycles=runner.cycles,
                    reference=f"fp32 host, {len(ans)} questions")

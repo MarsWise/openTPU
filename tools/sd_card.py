@@ -356,7 +356,8 @@ def main() -> int:
     if ecc0 is not None:
         from opentpu.host import memcal
         e1 = memcal.ecc(board.t)
-        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     print(P.report(), flush=True)
     ST.audit_print(P, "Stable Diffusion 1.5 LCM-LoRA + TAESD", ecc=(e1 if ecc0 is not None else None),
                    cycles=int(st.get("cycles", 0) or 0), reference=ref_note)

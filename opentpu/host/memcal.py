@@ -75,6 +75,42 @@ def ecc(t, clear: bool = False, data: Path = DATA) -> list | None:
             ddrcal.Chan(c, ch).w("ecc_clear", 1)
     return out
 
+# ECC acceptance (Kostya, 2026-12-19: "the main thing is that the errors are corrected"): with the default policy
+# "corrected" a run is trusted when no read was uncorrectable (the corrected count is logged, not failed: SECDED
+# repaired every such word before the core used it); OTPU_ECC_POLICY=strict restores "any ECC event: not trusted".
+ECC_POLICY_ENV = "OTPU_ECC_POLICY"
+ECC_CHECK = "no uncorrectable ECC errors over the run (corrected ones are repaired and logged)"
+
+
+def clean(ecc) -> bool:
+    """True when every channel's (corrected, uncorrectable) count is zero."""
+    return ecc is not None and not any(any(x) for x in ecc)
+
+
+def ecc_policy() -> str:
+    import os
+    v = os.environ.get(ECC_POLICY_ENV, "corrected").strip().lower()
+    return "strict" if v == "strict" else "corrected"
+
+
+def acceptable(ecc) -> bool:
+    """A count since the last clear that the policy accepts: strict, all zero; corrected, no uncorrectable."""
+    if ecc is None:
+        return False
+    if ecc_policy() == "strict":
+        return clean(ecc)
+    return not any(u for _, u in ecc)
+
+
+def ecc_ok(before, after) -> bool:
+    """Counters read before and after a run (not cleared between): the policy's verdict on the run."""
+    if before is None or after is None:
+        return before == after
+    if ecc_policy() == "strict":
+        return list(map(tuple, after)) == list(map(tuple, before))
+    return [u for _, u in after] == [u for _, u in before]
+
+
 
 def core_cpu(t, data: Path = DATA) -> bool:
     """The bitstream's LiteDRAM core calibrates itself (its CPU, opentpu.host.selfcal)."""

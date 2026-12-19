@@ -50,8 +50,13 @@ SECTIONS=(
 "smolvla_diffusion_vllm|21600|bash $C/r8_card_tests.sh"
 )
 # a section's output with an ECC event: a run marked NOT TRUSTED / ECC_DED, or an "after:" / "ECC ... ->" count not 0 / 0
-eccbad() { grep -qE "NOT TRUSTED|ECC_DED True|uncorrectable ECC error|ECC nonzero|CHECK FAIL: ECC" "$1" && return 0
-  grep -E "(after|scrub): build 0x[0-9a-f]+ ECC \[" "$1" | grep -E "after:" | grep -qvE "ECC \[\(0, 0\), \(0, 0\)\]"; }
+# OTPU_ECC_POLICY (memcal.ecc_policy): corrected (default) -- only an uncorrectable read is an event; strict -- any
+eccbad() { grep -qE "NOT TRUSTED|ECC_DED True|uncorrectable ECC error|ECC nonzero|CHECK FAIL: (ECC|no uncorrectable)" "$1" && return 0
+  if [ "${OTPU_ECC_POLICY:-corrected}" = strict ]; then
+    grep -E "(after|scrub): build 0x[0-9a-f]+ ECC \[" "$1" | grep -E "after:" | grep -qvE "ECC \[\(0, 0\), \(0, 0\)\]"
+  else
+    grep -E "after: build 0x[0-9a-f]+ ECC \[" "$1" | grep -qE "ECC \[\([0-9]+, [1-9][0-9]*\)|, \([0-9]+, [1-9][0-9]*\)\]"
+  fi; }
 if [ $LIST = 1 ]; then for e in "${SECTIONS[@]}"; do echo "${e%%|*}"; done; exit 0; fi
 for e in "${SECTIONS[@]}"; do
   n=${e%%|*}; rest=${e#*|}; to=${rest%%|*}; cmd=${rest#*|}

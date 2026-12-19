@@ -197,7 +197,8 @@ def main() -> int:
               f"device cycles {dr.L.cycles}", flush=True)
     if board is not None:
         e1 = memcal.ecc(board.t)
-        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     if frame_s and dr is not None:
         n = len(frame_s)
         R = dr.L.R

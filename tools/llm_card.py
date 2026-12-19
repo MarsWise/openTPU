@@ -220,7 +220,8 @@ def run(name, spec, W, ids, reference, decode, cfg, backend=None, ecc=None, cap=
         if ecc:
             e1 = ecc(eng)
             _PL.ecc = e1 if e1 else None
-            check(e1 == e0, "ECC counters unchanged over the run (else: not trusted)",
+            from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+            check(_ecc_ok(e0, e1), _ECC_CHECK,
                   f"{e0} -> {e1}")
     finally:
         close = getattr(getattr(eng, "backend", None), "close", None)

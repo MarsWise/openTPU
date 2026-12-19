@@ -301,7 +301,8 @@ def main() -> int:
     if board is not None:
         e1 = memcal.ecc(board.t)
         PL.ecc = e1
-        check(e1 == ecc0, "ECC counters unchanged (else: not trusted)", f"{ecc0} -> {e1}")
+        from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
+        check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     placement_from(cov, PL)
     print(PL.report(), flush=True)
     ST.audit_print(PL, f"LFM3-Omni-2B ({', '.join(parts)} part(s) only)", cycles=runner.cycles,

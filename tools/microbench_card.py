@@ -192,8 +192,8 @@ def main() -> int:
     ok = True
     if board is not None:
         e1 = memcal.ecc(board.t)
-        ok = all(int(x) == 0 for ch in e1 for x in ch)
-        print(f"CHECK {'PASS' if ok else 'FAIL'}: ECC counters unchanged/zero after the run ({ecc0} -> {e1})")
+        ok = memcal.ecc_ok(ecc0, e1)
+        print(f"CHECK {'PASS' if ok else 'FAIL'}: {memcal.ECC_CHECK} ({ecc0} -> {e1})")
         ok = ok and all(r.get("data_ok", True) for r in rows)
         print(f"CHECK {'PASS' if all(r.get('data_ok', True) for r in rows) else 'FAIL'}: every PCIe read equal to what was written")
     if a.json:
