@@ -11,7 +11,7 @@ git fetch -q /tmp/sync.bundle claude-head:refs/remotes/claude/feature && git mer
   || { echo "SYNC FAILED (host tree: $(git log --oneline -1))"; exit 1; }
 echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); card microbenchmarks"
 export PYTHONPATH=$R
-ODT=${ODT:-drv40_nom40}
+ODT=${ODT:-none}   # 2026-12-19: on 61eee804-ddrfloor drv40_nom40 made ch1 read corrected words in every calibration; the build values run clean (ODT=drv40_nom40 to apply it)
 if [ "$ODT" != none ]; then
   echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
   "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }

@@ -558,3 +558,20 @@ def test_hidden_out_is_the_final_norm_row(tiny):
         assert np.array_equal(a, b)
         hid.append(e1.hidden())
     assert _cos(np.stack(hid), want).min() > 0.995
+
+
+def test_weights_part_reads_one_expert_alone(tmp_path):
+    """Weights.part (upstream PR #12, a02206db): one expert of a fused tensor equals the whole tensor's row,
+    without the whole tensor cached."""
+    import numpy as np
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+    from opentpu.llm.qwen3 import Weights
+    x = torch.randn(8, 16, 32)
+    save_file({"model.layers.0.mlp.experts.gate_up_proj": x, "model.norm.weight": torch.ones(4)},
+              str(tmp_path / "model.safetensors"))
+    W = Weights(tmp_path)
+    W.CACHE = 0
+    got = W.part("model.layers.0.mlp.experts.gate_up_proj", 5)
+    assert np.array_equal(got, x[5].numpy())
+    assert W._big is None and "model.layers.0.mlp.experts.gate_up_proj" not in W._small

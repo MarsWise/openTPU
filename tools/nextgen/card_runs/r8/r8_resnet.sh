@@ -19,7 +19,7 @@ for m in torchvision onnx; do
   "$P" -c "import $m" 2>/dev/null || { echo "   installing $m"; "${P%/python}/pip" install -q "$m" || echo "   ($m install failed)"; }
 done
 export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
-ODT=${ODT:-drv40_nom40}
+ODT=${ODT:-none}   # 2026-12-19: on 61eee804-ddrfloor drv40_nom40 made ch1 read corrected words in every calibration; the build values run clean (ODT=drv40_nom40 to apply it)
 if [ "$ODT" != none ]; then
   echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
   "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }

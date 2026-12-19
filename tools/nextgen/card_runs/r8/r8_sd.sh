@@ -37,7 +37,7 @@ export PYTHONPATH=$R
 # DDR3 termination: the sweep of 2026-11-29 found only drive 40 ohm / RTT_NOM 40 without ECC events under load
 # (tools/ddr_odt_sweep.py; one clean run of six, not yet repeated). ODT=none leaves the build's values; the
 # preset is volatile and put back when this script ends.
-ODT=${ODT:-drv40_nom40}
+ODT=${ODT:-none}   # 2026-12-19: on 61eee804-ddrfloor drv40_nom40 made ch1 read corrected words in every calibration; the build values run clean (ODT=drv40_nom40 to apply it)
 if [ "$ODT" != none ]; then
   echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
   "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }

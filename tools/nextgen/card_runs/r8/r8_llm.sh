@@ -16,7 +16,7 @@ export PYTHONPATH=$R OTPU_MM_K0_REPORT=1
 # DDR3 termination: drive 40 ohm / RTT_NOM 40 (tools/ddr_odt_apply.py) was the only sweep setting without ECC events
 # under load in both sweeps of 2026-11-29; MiniCPM-V ran clean with it. ODT=none leaves the build's values; the
 # preset is volatile and put back when this script ends.
-ODT=${ODT:-drv40_nom40}
+ODT=${ODT:-none}   # 2026-12-19: on 61eee804-ddrfloor drv40_nom40 made ch1 read corrected words in every calibration; the build values run clean (ODT=drv40_nom40 to apply it)
 if [ "$ODT" != none ]; then
   echo "== $(date +%H:%M:%S) DDR3 preset $ODT"
   "$P" tools/ddr_odt_apply.py "$ODT" || { echo "== the preset failed; restored"; exit 1; }

@@ -123,3 +123,18 @@ then `litepcie` ca47de35 (15.10). No commit on any branch after 2026-11-11: noth
 Pull requests and issues: the GitHub API is not enabled for this session and github.com refuses
 the web fetch (robots), so they were not checked. The 2026-11-16 decision stands (DEFER the
 WG / BCU1525 core; port the small host items later).
+
+## 2026-12-19: upstream re-checked (git fetch of every branch and of refs/pull/*/head)
+
+- `FeSens/openTPU:main` = `d84db55712aba0d40811d7762cb052f05d55b7e5` (2026-11-11 18:37 -03:00, "Merge pull
+  request #11 from FeSens/fix-labels"): unchanged since the 2026-11-21 review; 235 commits not in
+  `feature/r7-fpga` (the deferred ~60-conflict merge). No branch has a commit after 2026-11-11.
+- New: pull request #12 (open, not merged; head `b2a99bdd`, 2026-12-15, author jouforge, 45 commits
+  2026-12-02..15): an AMD Alveo V80 (Versal, HBM) port -- boards/v80, rtl/boards/v80, targets/v80.toml,
+  QDMA scatterlist bound, 150 MHz core / 300 MHz pumped TMEM, silicon qualification of resident Qwen3.
+
+| Upstream commit | Date | Feature | Files | NextGen overlap | Decision | Integration | Verification |
+|---|---|---|---|---|---|---|---|
+| a02206db (PR #12) | 2026-12-02 | `Weights.part`: one expert of a fused checkpoint tensor read alone | opentpu/llm/qwen3.py | moe.py / qwen35.py already call `W.part` when present; our `Weights` lacked it (W[k][i] converted every expert) | PORT | this commit (Weights.part + test) | SOFTWARE VERIFIED (tests/test_qwen3.py, test_qwen3moe.py) |
+| PR #12 otpu_clk2x.tcl | 2026-12-07 | pumped-TMEM clock check recorded as a failure | boards/ypcb-00338/constraints/otpu_clk2x.tcl | our builds do not pump TMEM on the Kintex | DEFER (harmless) | -- | -- |
+| PR #12 V80 board, QDMA, HAS_TEMP, smi/diag | 2026-12-02..15 | V80 target | boards/v80, rtl, host | none (Kintex-7 YPCB-00338 only) | DEFER (reference for an HBM board) | -- | -- |

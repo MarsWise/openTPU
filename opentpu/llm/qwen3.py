@@ -242,6 +242,17 @@ class Weights(Mapping):
             self._big = (name, v)
         return v
 
+    def part(self, name, i) -> np.ndarray:
+        """Entry i along the first axis of tensor `name` (one expert of a fused expert tensor), read and converted
+        alone: W[name][i] converts every expert of the layer first (ported from upstream FeSens/openTPU PR #12,
+        a02206db 2026-12-02, "Load one routed expert at a time from fused checkpoint tensors"; llm/moe.py and
+        llm/qwen35.py call it when present)."""
+        import torch
+        h, k, rows = self._where[name]
+        if rows is not None or name in self._small or (self._big is not None and self._big[0] == name):
+            return self[name][i]
+        return finite(h.get_slice(k)[i].to(torch.float32).numpy(), f"{name}[{i}]")
+
     def __iter__(self):
         return iter(self._where)
 
