@@ -1191,17 +1191,69 @@ class DeviceGroupNorm:
 
     def __call__(self, x):
         import torch
-        from .kernels import eltwise as E
         B, C, G, dt = x.shape[0], x.shape[1], self.G, x.dtype
         L = int(np.prod(x.shape[2:])) if x.dim() > 2 else 1
-        a = x.detach().float().reshape(B, G, -1).transpose(0, 1).contiguous().numpy()
+        a = x.detach().float().reshape(B, G, -1).transpose(0, 1).contiguous().numpy()     # [G, B, N]
         N = a.shape[2]
         wg = np.ascontiguousarray(np.repeat(self.w, L).reshape(G, N))
         bg = np.ascontiguousarray(np.repeat(self.b, L).reshape(G, N))
-        y = self.runner.rows(E.group_norm, {"x": a.reshape(G * B, N)}, N, {"w": wg, "b": bg},
-                             G=G, eps=self.eps)
+        y = self._groups(a, wg, bg) if N <= self.runner.WIDE else self._wide(a, wg, bg)
         self.cov.delems["group_norm"] += y.size
-        return torch.from_numpy(y.reshape(G, B, N)).transpose(0, 1).reshape(x.shape).to(dt)
+        return torch.from_numpy(y).transpose(0, 1).reshape(x.shape).to(dt)
+
+    def _groups(self, a, wg, bg):
+        """kernels/eltwise.group_norm over chunks of whole groups (its rows are (group, sample) pairs: a chunk of rows
+        must hold whole groups, G = the chunk's groups -- Runner.rows' row chunks would split them)."""
+        from .kernels import eltwise as E
+        from .runtime import Input, Output
+        G, B, N = a.shape
+        y = np.empty_like(a)
+        g0, gs = 0, self.__dict__.get("_gs", G)
+        while g0 < G:
+            n = min(gs, G - g0)
+            try:
+                y[g0:g0 + n] = self.runner.run(
+                    E.group_norm, x=Input(np.ascontiguousarray(a[g0:g0 + n].reshape(n * B, N))),
+                    w=Input(wg[g0:g0 + n]), b=Input(bg[g0:g0 + n]), y=Output((n * B, N)), M=n * B, N=N, G=n,
+                    eps=self.eps).reshape(n, B, N)
+            except ProgramTooLong as e:
+                if n <= 1:
+                    raise
+                gs = self._gs = max(1, min(n - 1, n * e.cap // e.n))
+                continue
+            g0 += n
+        return y
+
+    def _wide(self, a, wg, bg):
+        """Rows wider than TMEM (the FLUX.2 VAE's 16 channels x 32 x 32 = 16384 values a group): two passes on the
+        device -- the row's sum and sum of squares in chunks (reduce_rows), then x * rstd + (-mean * rstd) a chunk at
+        a time (binary, the row's two numbers broadcast), then the per-element gain and bias. var = E[x^2] - mean^2."""
+        from .kernels import eltwise as E
+        r = self.runner
+        G, B, N = a.shape
+        R = G * B
+        c = next(w for w in range(r.WIDE, 0, -1) if N % w == 0)
+        k = N // c
+        A = np.ascontiguousarray(a.reshape(R * k, c))
+        s1 = r.rows(E.reduce_rows, {"x": A}, c, out_cols=1, op="sum")
+        sq = r.rows(E.binary, {"a": A, "b": A}, c, op="mul")
+        s2 = r.rows(E.reduce_rows, {"x": sq}, c, out_cols=1, op="sum")
+        S1 = r.rows(E.reduce_rows, {"x": s1.reshape(R, k)}, k, out_cols=1, op="sum")
+        S2 = r.rows(E.reduce_rows, {"x": s2.reshape(R, k)}, k, out_cols=1, op="sum")
+        m = r.rows(E.affine, {"x": S1.reshape(1, R)}, R, a=1.0 / N, b=0.0)
+        q = r.rows(E.affine, {"x": S2.reshape(1, R)}, R, a=1.0 / N, b=0.0)
+        m2 = r.rows(E.binary, {"a": m, "b": m}, R, op="mul")
+        var = r.rows(E.binary, {"a": q, "b": m2}, R, op="sub")
+        rstd = r.rows(E.unary, {"x": r.rows(E.affine, {"x": var}, R, a=1.0, b=self.eps)}, R, fn="rsqrt")
+        shift = r.rows(E.unary, {"x": r.rows(E.binary, {"a": m, "b": rstd}, R, op="mul")}, R, fn="neg")
+        rep = lambda v: np.ascontiguousarray(np.repeat(v.reshape(R), k).reshape(R * k, 1))     # (a move)
+        y = r.rows(E.binary, {"a": A, "b": rep(rstd)}, c, op="mul", bcol=True)
+        y = r.rows(E.binary, {"a": y, "b": rep(shift)}, c, op="add", bcol=True)
+        W = np.ascontiguousarray(np.repeat(wg, B, axis=0).reshape(R * k, c))                   # (moves)
+        Bb = np.ascontiguousarray(np.repeat(bg, B, axis=0).reshape(R * k, c))
+        y = r.rows(E.binary, {"a": y, "b": W}, c, op="mul")
+        y = r.rows(E.binary, {"a": y, "b": Bb}, c, op="add")
+        return y.reshape(G, B, N)
 
 
 class DeviceSpatialSoftmax:
