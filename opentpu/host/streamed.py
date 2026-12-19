@@ -231,7 +231,8 @@ def engine(model, cfg, backend="isa", cap: int = 4096, pool=None, experts: int =
         spec = replace(spec, vision_staged=vision_staged)
     if W is None:
         W = LazyWeights(model, mtp=True, mtp_from=mtp_from) if mtp else LazyWeights(model)
-    if json.loads((Path(model) / "config.json").read_text()).get("model_type") == "qwen3_moe":
+    cfgp = Path(model) / "config.json"
+    if cfgp.is_file() and json.loads(cfgp.read_text()).get("model_type") == "qwen3_moe":
         from opentpu.llm.qwen3moe import Names     # (lfm2's Spec: the checkpoint under its names)
         if mtp:
             raise ValueError(f"{model}: Qwen3-MoE has no MTP layer")
