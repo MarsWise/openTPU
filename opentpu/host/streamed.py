@@ -242,7 +242,7 @@ def engine(model, cfg, backend="isa", cap: int = 4096, pool=None, experts: int =
         if mtp:
             raise ValueError(f"{model}: Ling 2.0 has no MTP layer here")
         W = W if isinstance(W, LingNames) else LingNames(W, spec)
-    if json.loads((Path(model) / "config.json").read_text()).get("model_type") == "minicpm5_moe":
+    if cfgp.is_file() and json.loads(cfgp.read_text()).get("model_type") == "minicpm5_moe":
         from opentpu.llm.minicpm5 import Names as M5Names
         if mtp:
             raise ValueError(f"{model}: MiniCPM5-MoE has no MTP layer here")
