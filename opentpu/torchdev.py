@@ -455,11 +455,33 @@ class DeviceLinear:
         else:
             self.w, self.wlo = Weight(packed, fmt="int8"), None
         self.runner, self.cov, self.name, self.op = runner, cov, name, op
+        self.lin, self.wsplit, self._parts = lin, wsplit, None
+
+    def _split_columns(self, e) -> None:
+        """A layer too large for one program even at D rows (FLUX.2's 3072 x 18432 SwiGLU input): its output
+        columns in parts (multiples of D) each its own DeviceLinear, the results concatenated (the same products)."""
+        import torch.nn as nn
+        D = self.runner.cfg.D
+        parts = max(2, -(-e.n * 5 // (e.cap * 4)))
+        cols = -(-(-(-self.N // parts)) // D) * D       # ceil(ceil(N / parts) / D) * D
+        self._parts = []
+        W, B = self.lin.weight.detach(), (self.lin.bias.detach() if self.lin.bias is not None else None)
+        for c0 in range(0, self.N, cols):
+            c1 = min(self.N, c0 + cols)
+            sub = nn.Linear(self.K, c1 - c0, bias=B is not None)
+            sub.weight.data = W[c0:c1].float()
+            if B is not None:
+                sub.bias.data = B[c0:c1].float()
+            self._parts.append(DeviceLinear(sub, self.runner, self.cov, f"{self.name}[{c0}:{c1}]",
+                                            self.wsplit, self.op))
+        self.w = self.wlo = None                    # (the parts hold the weights)
 
     def __call__(self, x):
         import torch
         from .kernels import linear as L
         from .runtime import Input, Output
+        if self._parts is not None:                 # (each part counts its own MACs)
+            return torch.cat([p(x) for p in self._parts], -1)
         shp, dt = x.shape, x.dtype
         a = x.detach().float().reshape(-1, self.K).cpu().numpy()
         M = a.shape[0]
@@ -480,7 +502,10 @@ class DeviceLinear:
                     y=Output((n, self.N)), M=n, K=self.K, N=self.N, **kw)
             except ProgramTooLong as e:
                 if n <= D:
-                    raise
+                    if self.N <= D:
+                        raise
+                    self._split_columns(e)
+                    return self(x)
                 step = max(D, min(n - 1, n * e.cap // e.n) // D * D)
                 self._step = step
                 continue
