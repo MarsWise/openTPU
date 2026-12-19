@@ -51,7 +51,7 @@ SECTIONS=(
 )
 # a section's output with an ECC event: a run marked NOT TRUSTED / ECC_DED, or an "after:" / "ECC ... ->" count not 0 / 0
 # OTPU_ECC_POLICY (memcal.ecc_policy): corrected (default) -- only an uncorrectable read is an event; strict -- any
-eccbad() { grep -qE "NOT TRUSTED|ECC_DED True|uncorrectable ECC error|ECC nonzero|CHECK FAIL: (ECC|no uncorrectable)" "$1" && return 0
+eccbad() { grep -vE "^== [0-9:]+ [0-9a-f]{7,} " "$1" | grep -qE "NOT TRUSTED|ECC_DED True|uncorrectable ECC error|ECC nonzero|CHECK FAIL: (ECC|no uncorrectable)" && return 0
   if [ "${OTPU_ECC_POLICY:-corrected}" = strict ]; then
     grep -E "(after|scrub): build 0x[0-9a-f]+ ECC \[" "$1" | grep -E "after:" | grep -qvE "ECC \[\(0, 0\), \(0, 0\)\]"
   else
