@@ -79,7 +79,7 @@ def ecc(t, clear: bool = False, data: Path = DATA) -> list | None:
 # "corrected" a run is trusted when no read was uncorrectable (the corrected count is logged, not failed: SECDED
 # repaired every such word before the core used it); OTPU_ECC_POLICY=strict restores "any ECC event: not trusted".
 ECC_POLICY_ENV = "OTPU_ECC_POLICY"
-ECC_CHECK = "no uncorrectable ECC errors over the run (corrected ones are repaired and logged)"
+ECC_CHECK = "ECC: no read was uncorrectable over the run (corrected ones are repaired and logged)"
 
 
 def clean(ecc) -> bool:
