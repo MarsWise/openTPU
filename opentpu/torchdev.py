@@ -460,8 +460,7 @@ class DeviceLinear:
     def _split_columns(self, e) -> None:
         """A layer too large for one program even at D rows (FLUX.2's 3072 x 18432 SwiGLU input): its output
         columns in parts (multiples of D) each its own DeviceLinear, the results concatenated (the same products)."""
-        import torch
-        import torch.nn as nn
+        import types
         D = self.runner.cfg.D
         parts = max(2, -(-e.n * 5 // (e.cap * 4)))
         cols = -(-(-(-self.N // parts)) // D) * D       # ceil(ceil(N / parts) / D) * D
@@ -469,10 +468,8 @@ class DeviceLinear:
         W, B = self.lin.weight.detach(), (self.lin.bias.detach() if self.lin.bias is not None else None)
         for c0 in range(0, self.N, cols):
             c1 = min(self.N, c0 + cols)
-            sub = torch.nn.utils.skip_init(nn.Linear, self.K, c1 - c0, bias=B is not None)   # (no host init)
-            sub.weight.data = W[c0:c1].float()
-            if B is not None:
-                sub.bias.data = B[c0:c1].float()
+            # (a plain holder, not an nn.Linear: a module's constructor initializes its weights on the host)
+            sub = types.SimpleNamespace(weight=W[c0:c1], bias=None if B is None else B[c0:c1])
             self._parts.append(DeviceLinear(sub, self.runner, self.cov, f"{self.name}[{c0}:{c1}]",
                                             self.wsplit, self.op))
         self.w = self.wlo = None                    # (the parts hold the weights)
