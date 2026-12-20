@@ -527,6 +527,10 @@ def run_isa(cfg, progs, img: np.ndarray) -> tuple[np.ndarray, int]:
     return img, n
 
 
+_ENTRIES: dict = {}           # wait entries by waits.entries_key (pure functions of the program): kept across plans
+_ENTRIES_MAX = 200000
+
+
 def board_entries(board, words: list, progs: list, workers: int | None = None) -> list:
     """Every program's wait entries (None each without a wait-entry sequencer), computed before
     the run: once per distinct program (a denoising loop's steps repeat theirs) and in parallel.
@@ -542,7 +546,8 @@ def board_entries(board, words: list, progs: list, workers: int | None = None) -
             for w, p in zip(words, progs)]
     first: dict = {}
     for i, k in enumerate(keys):
-        first.setdefault(k, i)
+        if k not in _ENTRIES:                   # (computed by an earlier plan: d3's questions share all
+            first.setdefault(k, i)              # but a few programs)
     items = [(words[i], None, progs[i]) for i in first.values()]
     n = workers if workers is not None else min(os.cpu_count() or 1, 16)
     pool = None
@@ -554,8 +559,11 @@ def board_entries(board, words: list, progs: list, workers: int | None = None) -
     finally:
         if pool is not None:
             pool.shutdown()
-    by = dict(zip(first.keys(), got))
-    return [by[k] for k in keys]
+    for k, e in zip(first.keys(), got):
+        if len(_ENTRIES) >= _ENTRIES_MAX:
+            _ENTRIES.pop(next(iter(_ENTRIES)))
+        _ENTRIES[k] = e
+    return [_ENTRIES[k] for k in keys]
 
 
 def run_board(board, progs, at: int, workers: int | None = None) -> dict:
