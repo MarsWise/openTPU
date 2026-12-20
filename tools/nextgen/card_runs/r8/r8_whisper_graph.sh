@@ -11,7 +11,7 @@ cd "$R" || exit 1
 echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); Whisper encoder graph"
 export PYTHONPATH=$R
 timeout 7200 "$P" tools/whisper_card.py "$M" --audio "$M/speech.wav" --new 64 --wsplit --graph --strict-fpga "$@" 2>&1 \
-  | grep -v -E "^\[transformers\]|Loading weights|encoder layer" | tail -45
+  | grep -v -E "^\[transformers\]|Loading weights|encoder layer|^  (device|host) " | tail -60
 rc=${PIPESTATUS[0]}
 echo "== $(date +%T) DONE rc $rc"
 exit $rc

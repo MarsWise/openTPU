@@ -9,7 +9,7 @@ R=$HOME/openTPU_BitNET; P=$HOME/claude_venv/bin/python
 cd "$R" || exit 1
 echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); d3-edge resident graph"
 export PYTHONPATH=$R
-timeout 3600 "$P" tools/d3_card.py $HOME/llm_card/d3-edge --graph --strict-fpga "$@" 2>&1 | grep -v -E "^\[transformers\]|Loading weights" | tail -40
+timeout 3600 "$P" tools/d3_card.py $HOME/llm_card/d3-edge --graph --strict-fpga "$@" 2>&1 | grep -v -E "^\[transformers\]|Loading weights|^  (device|host) " | tail -60
 rc=${PIPESTATUS[0]}
 echo "== $(date +%T) DONE rc $rc"
 exit $rc
