@@ -59,6 +59,78 @@ def _raw(a: np.ndarray) -> np.ndarray:
     return b.view(np.float32)
 
 
+def _psa(g: O.Graph, r: O.Node, uses: dict):
+    """YOLO26's position-sensitive attention as exported: Reshape(qkv conv) -> [1, nh, c, HW],
+    Split over c into q, k, v; softmax(q^T k * scale) applied to v; Reshape back to
+    [1, nh * dv, H, W]; v also reshaped to [1, nh * dv, H, W] (the positional conv's input).
+    Returns the block's names, or None."""
+    sh = g.shapes.get(r.outputs[0])
+    us = uses.get(r.outputs[0], [])
+    if not sh or len(sh) != 4 or len(us) != 1 or us[0].op != "Split" or \
+            us[0].attrs.get("axis") not in (2, -2) or len(us[0].outputs) != 3:
+        return None
+    sp = us[0]
+    q, k, v = sp.outputs
+    dq, dk, dv = (int(x) for x in g.init[sp.inputs[1]])
+
+    def only(name, op):
+        u = uses.get(name, [])
+        return u[0] if len(u) == 1 and u[0].op == op else None
+    tq = only(q, "Transpose")
+    mm = only(tq.outputs[0], "MatMul") if tq else None
+    mul = only(mm.outputs[0], "Mul") if mm else None
+    smx = only(mul.outputs[0], "Softmax") if mul else None
+    tp = only(smx.outputs[0], "Transpose") if smx else None
+    mm2 = only(tp.outputs[0], "MatMul") if tp else None
+    rs = only(mm2.outputs[0], "Reshape") if mm2 else None
+    vu = uses.get(v, [])
+    rv = [u for u in vu if u.op == "Reshape"]
+    if not (rs and mm.inputs == [tq.outputs[0], k] and mm2.inputs[0] == v and len(rv) == 1 and
+            len(vu) == 2 and tq.attrs.get("perm") == [0, 1, 3, 2] and
+            tp.attrs.get("perm") == [0, 1, 3, 2] and smx.attrs.get("axis", -1) in (-1, 3)):
+        return None
+    c = [i for i in mul.inputs if i in g.init]
+    if len(c) != 1 or g.init[c[0]].size != 1:
+        return None
+    return dict(nh=sh[1], cdim=sh[2], dq=dq, dk=dk, dv=dv, scale=float(g.init[c[0]].reshape(-1)[0]),
+                out=rs.outputs[0], v4=rv[0].outputs[0],
+                skip={sp.name, tq.name, mm.name, mul.name, smx.name, tp.name, mm2.name, rs.name,
+                      rv[0].name})
+
+
+def _expand_attention(pl: G.Plan, cfg) -> None:
+    """Each "attn" op as the programs of resident.Graph.attention (the keys quantized into
+    its scratch, then the queries in blocks that fit IMEM), a head after another; placed where
+    the op was. Called after layout (the buffers' addresses)."""
+    from . import resident as RS
+    ops = []
+    for op in pl.ops:
+        if op.kind != "attn":
+            ops.append(op)
+            continue
+        p = op.p
+        L, dh, dv = p["L"], p["dh"], p["dv"]
+        ob, vb = op.out.buf, p["v"]
+        for h, (qb, kb) in enumerate(p["heads"]):
+            rg = RS.Graph(cfg, base=p["kv"].addr)
+            q = RS.DT(qb.addr, L, dh)
+            k = RS.DT(kb.addr, L, dh)
+            v = RS.DT(vb.addr + 4 * h * dv, L, dv, rs=vb.C)
+            o = RS.DT(ob.addr + 4 * h * dv, L, dv, rs=ob.C)
+            if dh != dv:
+                raise NotImplementedError("attention with q / k wider than v")
+            rg.attention(q, k, v, H=1, KVH=1, dh=dh, groups=[(0, L, L)], scale=p["scale"], o=o,
+                         name=f"{op.name}.h{h}")
+            if rg.top > p["kv"].addr + p["kv"].nbytes:
+                raise ValueError(f"{op.name}: attention scratch {rg.top - p['kv'].addr} bytes, "
+                                 f"{p['kv'].nbytes} reserved")
+            for name, kern, args in rg.ops:
+                e = G.Op("kernel", name, None, op.out)
+                pl.extra.append((e, kern, lambda _p, args=args: args))
+                ops.append(e)
+    pl.ops = ops
+
+
 class Lowered:
     """lower()'s result: the plan, the input buffer's name, the output values by ONNX name,
     and the placement (ONNX op -> count, every one on the device)."""
@@ -67,8 +139,25 @@ class Lowered:
         self.plan, self.inp, self.outputs, self.placed = plan, inp, outputs, placed
 
 
-def lower(g: O.Graph, D: int, wsplit: bool = False) -> Lowered:
+def needed(g: O.Graph, outputs) -> set:
+    """The names of the nodes the given tensors depend on."""
+    prod = {o: n for n in g.nodes for o in n.outputs}
+    need, todo = set(), list(outputs)
+    while todo:
+        n = prod.get(todo.pop())
+        if n is None or n.name in need:
+            continue
+        need.add(n.name)
+        todo.extend(i for i in n.inputs if i and i not in g.init)
+    return need
+
+
+def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
+    """outputs: the tensors the device graph ends at (default the graph's own); the nodes after
+    them are the caller's (host_tail)."""
     pl = G.Plan(wsplit)
+    outputs = list(g.outputs) if outputs is None else list(outputs)
+    want = needed(g, outputs)
     uses: dict[str, list] = {}
     for n in g.nodes:
         for i in n.inputs:
@@ -98,10 +187,26 @@ def lower(g: O.Graph, D: int, wsplit: bool = False) -> Lowered:
         producer[id(op.out)] = op
 
     def one_use(name):
-        return len(uses.get(name, [])) == 1 and name not in g.outputs
+        return len([u for u in uses.get(name, []) if u.name in want]) == 1 and \
+            name not in outputs
+
+    whole_of: dict[tuple, G.Val] = {}
+
+    def whole(v: G.Val, why: str) -> G.Val:
+        """A channel slice copied into a buffer of its own (once): a convolution reads whole
+        rows of its input buffer."""
+        if v.whole:
+            return v
+        key = (id(v.buf), v.c0, v.C)
+        if key not in whole_of:
+            w = G.Val(pl.buf(f"{why}.in{v.c0}", v.buf.H, v.buf.W, v.C))
+            add_op(G.Op("copy", f"{why}.copy{v.c0}", v, w))
+            whole_of[key] = w
+            count("Slice -> copy (VPU)")
+        return whole_of[key]
 
     for n in g.nodes:
-        if n.name in skip:
+        if n.name in skip or n.name not in want:
             continue
         at = n.attrs
         if n.op == "Conv":
@@ -117,8 +222,7 @@ def lower(g: O.Graph, D: int, wsplit: bool = False) -> Lowered:
                     any(d != 1 for d in at.get("dilations", [1, 1])) or at.get("auto_pad", "NOTSET") \
                     not in ("NOTSET", b"NOTSET"):
                 raise NotImplementedError(f"Conv {n.name}: kernel {kh}x{kw}, strides {st}, pads {pd}")
-            if not x.whole:
-                raise NotImplementedError(f"Conv {n.name}: input is a channel slice")
+            x = whole(x, n.name)
             out_name, act = n.outputs[0], "none"
             if out_name in relu:
                 act = "relu"
@@ -219,6 +323,51 @@ def lower(g: O.Graph, D: int, wsplit: bool = False) -> Lowered:
                 c0 += v.C
             env[n.outputs[0]] = G.Val(cb)
             count("Concat (channel slices)")
+        elif n.op == "Slice" and len(g.shapes.get(n.inputs[0], [])) == 4 and \
+                n.inputs[0] in env:
+            x = env[n.inputs[0]]
+            st, en = int(g.init[n.inputs[1]][0]), int(g.init[n.inputs[2]][0])
+            ax = int(g.init[n.inputs[3]][0]) if len(n.inputs) > 3 and n.inputs[3] else 0
+            step = int(g.init[n.inputs[4]][0]) if len(n.inputs) > 4 and n.inputs[4] else 1
+            en = min(en, x.C)
+            if ax != 1 or step != 1 or st < 0 or len(g.init[n.inputs[1]]) != 1:
+                raise NotImplementedError(f"Slice {n.name}: axis {ax}, step {step}")
+            env[n.outputs[0]] = G.Val(x.buf, x.c0 + st, en - st)
+            count("Slice over channels (a view)")
+        elif n.op == "Split" and at.get("axis") == 1 and n.inputs[0] in env:
+            x = env[n.inputs[0]]
+            sizes = [int(v) for v in g.init[n.inputs[1]]]
+            c0 = 0
+            for o, c in zip(n.outputs, sizes):
+                env[o] = G.Val(x.buf, x.c0 + c0, c)
+                c0 += c
+            count("Split over channels (views)")
+        elif n.op == "Reshape" and n.inputs[0] in env and _psa(g, n, uses) is not None:
+            blk = _psa(g, n, uses)
+            skip.update(blk["skip"])
+            x = whole(env[n.inputs[0]], n.name)
+            nh, cdim, dq, dk, dv, sc = (blk[k] for k in ("nh", "cdim", "dq", "dk", "dv", "scale"))
+            H, W = x.buf.H, x.buf.W
+            dh = max(dq, dv)
+            vb = pl.buf(f"{n.name}.v", H, W, nh * dv)
+            ob = pl.buf(f"{n.name}.o", H, W, nh * dv)
+            from .kernels.sdpa import kv_words
+            kvb = pl.buf(f"{n.name}.kv", 1, 1, kv_words(1, H * W, dh, D) + 1024)
+            heads = []
+            for h in range(nh):
+                b0 = x.c0 + h * cdim
+                qb = pl.buf(f"{n.name}.q{h}", H, W, dh)
+                kb = pl.buf(f"{n.name}.k{h}", H, W, dh)
+                for src, dst in (((b0, dq), G.Val(qb, 0, dq)), ((b0 + dq, dk), G.Val(kb, 0, dk)),
+                                 ((b0 + dq + dk, dv), G.Val(vb, h * dv, dv))):
+                    add_op(G.Op("copy", f"{n.name}.h{h}.copy{src[0]}", G.Val(x.buf, *src), dst))
+                heads.append((qb, kb))
+            op = G.Op("attn", n.name, None, G.Val(ob),
+                      dict(heads=heads, v=vb, kv=kvb, nh=nh, dh=dh, dv=dv, scale=sc, L=H * W))
+            add_op(op)
+            env[blk["out"]] = op.out
+            env[blk["v4"]] = G.Val(vb)
+            count("PSA attention (copies + MXU flash attention)")
         elif n.op == "GlobalAveragePool":
             x = env[n.inputs[0]]
             if not x.whole:
@@ -268,7 +417,7 @@ def lower(g: O.Graph, D: int, wsplit: bool = False) -> Lowered:
             raise NotImplementedError(f"{n.op} {n.name}: no device lowering (strict: no host "
                                       "fallback)")
     outs = {}
-    for o in g.outputs:
+    for o in outputs:
         if o not in env:
             raise NotImplementedError(f"output {o} is not a device value")
         outs[o] = env[o]
@@ -278,10 +427,11 @@ def lower(g: O.Graph, D: int, wsplit: bool = False) -> Lowered:
     return Lowered(pl, inp, outs, placed)
 
 
-def build(g: O.Graph, cfg, wsplit: bool = False) -> Lowered:
+def build(g: O.Graph, cfg, wsplit: bool = False, outputs=None) -> Lowered:
     """lower, layout, compile (one program an op)."""
-    lo = lower(g, cfg.D, wsplit)
+    lo = lower(g, cfg.D, wsplit, outputs)
     size = lo.plan.layout(cfg.D)
+    _expand_attention(lo.plan, cfg)
     if size > cfg.DRAM_BYTES:
         raise ValueError(f"graph image {size} bytes, DRAM {cfg.DRAM_BYTES}")
     lo.plan.size = size
@@ -300,3 +450,18 @@ def read_output(plan: G.Plan, img: np.ndarray, v: G.Val) -> np.ndarray:
 def put_input(lo: Lowered, img: np.ndarray, x: np.ndarray) -> None:
     """NCHW batch-1 input into its buffer."""
     lo.plan.put_input(img, lo.inp, np.transpose(np.asarray(x, np.float32)[0], (1, 2, 0)))
+
+
+def host_tail(g: O.Graph, lo: Lowered, vals: dict) -> dict:
+    """The nodes after the device graph's outputs on the host's numpy interpreter (onnx_cnn's
+    operators): vals the device outputs by name (NCHW). Returns the graph's outputs."""
+    want = needed(g, list(lo.outputs))
+    v = dict(g.init)
+    v.update(vals)
+    for n in g.nodes:
+        if n.name in want:
+            continue
+        r = O._op(n, [v[i] if i != "" else None for i in n.inputs])
+        for o, val in zip(n.outputs, r if isinstance(r, (tuple, list)) else (r,)):
+            v[o] = val
+    return {o: v[o] for o in g.outputs}

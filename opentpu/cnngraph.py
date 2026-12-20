@@ -350,7 +350,8 @@ class Plan:
                 bound = dict(x=ib.rows(0, ib.W * ib.C), y=y, H=ib.H, W=ib.W, C=ib.C)
                 kern = C.upsample2x
             elif op.kind == "copy":
-                bound = dict(x=ib.interior(), y=y, H=ib.H, W=ib.W, C=ib.C)
+                iv = op.inp                    # (a channel slice of its buffer, or all of it)
+                bound = dict(x=ib.interior(iv.c0, iv.C), y=y, H=ib.H, W=ib.W, C=iv.C)
                 kern = C.copy_into
             else:
                 raise NotImplementedError(op.kind)

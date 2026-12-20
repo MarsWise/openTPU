@@ -85,3 +85,56 @@ def test_unsupported_operator_is_refused(tmp_path):
                       input_names=["x"], output_names=["y"], dynamo=False)
     with pytest.raises(NotImplementedError, match="Tanh"):
         OG.lower(O.load(str(p)), 128)
+
+
+class PSA(nn.Module):
+    """YOLO26's C2PSA block in miniature: cv1, split, position-sensitive attention (2 heads,
+    key_dim 32, head_dim 64) + positional depthwise conv, FFN, concat, cv2; SiLU convs."""
+
+    def __init__(self, c=128):
+        super().__init__()
+        def cbs(ci, co, k=1, g=1, act=True):
+            return nn.Sequential(nn.Conv2d(ci, co, k, 1, k // 2, groups=g), nn.SiLU() if act else nn.Identity())
+        self.cv1, self.cv2 = cbs(2 * c, 2 * c), cbs(2 * c, 2 * c)
+        self.nh, self.kd, self.hd = 2, 32, c // 2
+        self.qkv = cbs(c, c + 2 * self.nh * self.kd, act=False)
+        self.pe = cbs(c, c, 3, g=c, act=False)
+        self.proj = cbs(c, c, act=False)
+        self.ffn = nn.Sequential(cbs(c, 2 * c), cbs(2 * c, c, act=False))
+        self.scale = self.kd ** -0.5
+
+    def attn(self, x):
+        B, C, H, W = x.shape
+        q, k, v = self.qkv(x).view(B, self.nh, 2 * self.kd + self.hd, H * W).split(
+            [self.kd, self.kd, self.hd], dim=2)
+        a = ((q.transpose(-2, -1) @ k) * self.scale).softmax(dim=-1)
+        y = (v @ a.transpose(-2, -1)).view(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
+        return self.proj(y)
+
+    def forward(self, x):
+        a, b = self.cv1(x).split((128, 128), dim=1)
+        b = b + self.attn(b)
+        b = b + self.ffn(b)
+        return self.cv2(torch.cat((a, b), 1))
+
+
+def test_psa_attention_block_on_isa(tmp_path):
+    from opentpu import onnx_cnn as O, onnx_graph as OG
+    from opentpu.isasim import lean_config
+    torch.manual_seed(0)
+    m = PSA().eval()
+    p = tmp_path / "psa.onnx"
+    torch.onnx.export(m, torch.randn(1, 256, 8, 8), str(p), opset_version=18,
+                      input_names=["x"], output_names=["y"], dynamo=False)
+    g = O.load(str(p))
+    cfg = lean_config(DRAM_BYTES=1 << 26)
+    lo = OG.build(g, cfg)
+    assert "PSA attention (copies + MXU flash attention)" in lo.placed
+    x = np.random.default_rng(2).standard_normal((1, 256, 8, 8)).astype(np.float32)
+    want = O.run(g, x)["y"]
+    img = lo.plan.image(lo.plan.size, cfg.D)
+    OG.put_input(lo, img, x)
+    got = OG.read_output(lo.plan, lo.plan.run_isa(cfg, img), lo.outputs["y"])
+    cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
+    print("psa cos", cos, lo.placed)
+    assert cos > 0.995, cos
