@@ -68,4 +68,6 @@ def test_llm_card_hf_on_the_isa(tmp_path, make):
     fails = LC.run("hf tiny", spec, W, ids, ref, dec, board_config(DRAM_BYTES=1 << 28), cap=256,
                    new=4, out=lines.append)
     assert fails == 0, "\n".join(lines)
-    assert sum(1 for x in lines if x.startswith("CHECK PASS")) == 3, lines
+    # rows 1 .. by the cosine, row 0 by KL + top token, the next token, the greedy tokens
+    assert sum(1 for x in lines if x.startswith("CHECK PASS")) == 4, lines
+    assert any("row 0 (no context): KL" in x for x in lines), lines
