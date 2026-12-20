@@ -297,8 +297,12 @@ def main(argv=None) -> int:
         if a.graph_decoder:
             if board is None or not a.graph:
                 raise SystemExit("--graph-decoder: with --graph on the card")
-            nprompt = next(i for i, x in enumerate(ids_ref) if x < tok.convert_tokens_to_ids("<|endoftext|>"))
-            ids = decoder_graph(a, m, encoder_graph.last, runner, board, cov, ids_ref[:nprompt], a.new)
+            tok.set_prefix_tokens(language=a.language, task="transcribe", predict_timestamps=False)
+            prompt = list(tok.prefix_tokens)          # <|startoftranscript|><|en|><|transcribe|><|notimestamps|>
+            ids = decoder_graph(a, m, encoder_graph.last, runner, board, cov, prompt, a.new)
+            if ids_ref[:len(prompt)] != prompt:       # (transformers 5's generate returns the ids after the prompt)
+                ids = ids[len(prompt):]
+            print(f"prompt {prompt}; device ids {ids}; fp32 ids {ids_ref}", flush=True)
         else:
             ids = m.generate(encoder_outputs=BaseModelOutput(last_hidden_state=enc), **gen)[0].tolist()   # (the device's encoder output, once)
         t_gen = time.time() - t0
