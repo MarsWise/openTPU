@@ -32,16 +32,20 @@ def dwcausal_k(x, w, y, L: int, C: int, K: int, act: str = "silu", rows: int = 8
     depthwise convolution, w [K, C] tap-major); blocks of rows x columns that fit TMEM."""
     from .kernels import eltwise as E
     f = E.UNARY[act] if act != "none" else None
+    cols = min(cols, C)
+    T = ol.empty([rows + K - 1, cols])             # (allocated once: a block's tiles are views of them)
+    A = ol.empty([rows, cols])
+    Wt = [ol.empty([cols]) for _ in range(K)]
     for c0 in range(0, C, cols):
         cw = min(cols, C - c0)
-        wt = [ol.load(w[k, c0:c0 + cw]) for k in range(K)]
-        t = ol.empty([rows + K - 1, cw])
-        acc = ol.empty([rows, cw])
+        wt = [Wt[k][0:cw] for k in range(K)]
+        for k in range(K):
+            ol.load(w[k, c0:c0 + cw], out=wt[k])
         for r0 in range(0, L, rows):
             n = min(rows, L - r0)
-            tv = t[0:n + K - 1, :]
+            tv = T[0:n + K - 1, 0:cw]
             ol.load(x[r0:r0 + n + K - 1, c0:c0 + cw], out=tv)
-            av = acc[0:n, :]
+            av = A[0:n, 0:cw]
             av.set(tv[0:n, :] * wt[0][None, :])
             for k in range(1, K):
                 av.set(av + tv[k:k + n, :] * wt[k][None, :])
@@ -81,6 +85,17 @@ def split_q(sd: dict, a: str, H: int, hd: int, d: int):
         sd[a + "q_proj.q"] = np.ascontiguousarray(qw[:, 0].reshape(H * hd, d))
         sd[a + "q_proj.gate"] = np.ascontiguousarray(qw[:, 1].reshape(H * hd, d))
     return sd[a + "q_proj.q"], sd[a + "q_proj.gate"]
+
+
+def rms(g, x, w, eps, y, name, rows: int = 512):
+    """Graph.rms_norm in programs of at most `rows` rows (the rows are independent; one program over d3's 2048 head
+    rows was 4738 instructions)."""
+    from .kernels import eltwise as E
+    wv = g.vec(w)
+    for i, r0 in enumerate(range(0, x.L, rows)):
+        r1 = min(x.L, r0 + rows)
+        g.op(f"{name}.{i}", E.rms_norm, x=x.rows(r0, r1), w=wv, y=y.rows(r0, r1), M=r1 - r0, N=x.C, eps=eps)
+    return y
 
 
 class Encoder:
@@ -134,7 +149,7 @@ class Encoder:
         self.chunk = chunk
         for i, kind in enumerate(types):
             p = f"layers.{i}."
-            g.rms_norm(x, 1.0 + w(p + "input_layernorm.weight"), eps, y=hn, name=f"l{i}.ln1")
+            rms(g, x, 1.0 + w(p + "input_layernorm.weight"), eps, hn, f"l{i}.ln1")
             if kind == "linear_attention":
                 a = p + "linear_attn."
                 mxr = RS.DT(mx.addr, L, Cc, mx.pad)
@@ -165,8 +180,8 @@ class Encoder:
                          b=Tensor(bb.addr + 4 * r0 * HV, (n, HV), (HV, 1)), A_log=Al, dt_bias=dtb,
                          state_out=stt(dst), y=Tensor(core.addr + 4 * r0 * HV * dv, (n, HV, dv), (HV * dv, dv, 1)))
                     cur_in = dst
-                g.rms_norm(RS.DT(core.addr, L * HV, dv), w(a + "norm.weight"), eps,
-                           y=RS.DT(nrm.addr, L * HV, dv), name=f"l{i}.gnorm")
+                rms(g, RS.DT(core.addr, L * HV, dv), w(a + "norm.weight"), eps, RS.DT(nrm.addr, L * HV, dv),
+                    f"l{i}.gnorm")
                 g.unary(z, "silu", y=zs, name=f"l{i}.zsilu")
                 g.mul(nrm, zs, y=nrm, name=f"l{i}.gate")
                 g.linear(nrm, w(a + "out_proj.weight"), None, y=t, name=f"l{i}.out", wsplit=wsplit)
@@ -177,10 +192,10 @@ class Encoder:
                 g.linear(hn, go, None, y=gate, name=f"l{i}.gate_proj", wsplit=wsplit)
                 g.linear(hn, w(a + "k_proj.weight"), None, y=kk, name=f"l{i}.k", wsplit=wsplit)
                 g.linear(hn, w(a + "v_proj.weight"), None, y=vv, name=f"l{i}.v", wsplit=wsplit)
-                g.rms_norm(RS.DT(q.addr, L * H, hd), 1.0 + w(a + "q_norm.weight"), eps,
-                           y=RS.DT(q.addr, L * H, hd), name=f"l{i}.qn")
-                g.rms_norm(RS.DT(kk.addr, L * KVH, hd), 1.0 + w(a + "k_norm.weight"), eps,
-                           y=RS.DT(kk.addr, L * KVH, hd), name=f"l{i}.kn")
+                rms(g, RS.DT(q.addr, L * H, hd), 1.0 + w(a + "q_norm.weight"), eps, RS.DT(q.addr, L * H, hd),
+                    f"l{i}.qn")
+                rms(g, RS.DT(kk.addr, L * KVH, hd), 1.0 + w(a + "k_norm.weight"), eps, RS.DT(kk.addr, L * KVH, hd),
+                    f"l{i}.kn")
                 for nm, tt, hh in (("qr", q, H), ("kr", kk, KVH)):
                     g.op(f"l{i}.{nm}", ropep_k, x=tt.rows(), cos=cs.rows(), sin=sn.rows(), y=tt.rows(), H=hh, dh=hd,
                          rd=rd)
@@ -191,13 +206,13 @@ class Encoder:
                 g.linear(o, w(a + "o_proj.weight"), None, y=t, name=f"l{i}.o", wsplit=wsplit)
             g.add(x, t, y=x, name=f"l{i}.res1")
             m = p + "mlp."
-            g.rms_norm(x, 1.0 + w(p + "post_attention_layernorm.weight"), eps, y=hn, name=f"l{i}.ln2")
+            rms(g, x, 1.0 + w(p + "post_attention_layernorm.weight"), eps, hn, f"l{i}.ln2")
             g.linear(hn, w(m + "gate_proj.weight"), None, y=fg, act="silu", name=f"l{i}.gp", wsplit=wsplit)
             g.linear(hn, w(m + "up_proj.weight"), None, y=fu, name=f"l{i}.up", wsplit=wsplit)
             g.mul(fg, fu, y=fg, name=f"l{i}.gu")
             g.linear(fg, w(m + "down_proj.weight"), None, y=t, name=f"l{i}.down", wsplit=wsplit)
             g.add(x, t, y=x, name=f"l{i}.res2")
-        self.out = g.rms_norm(x, 1.0 + w("norm.weight"), eps, y=hn, name="norm")
+        self.out = rms(g, x, 1.0 + w("norm.weight"), eps, hn, "norm")
         self.logits = None
         if readout is not None:
             last = RS.DT(hn.addr + 4 * (nk - 1) * d, 1, d)
