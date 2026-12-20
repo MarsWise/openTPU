@@ -80,6 +80,60 @@ def compare(ref, dev, thr=0.25):
     return (hit / len(rr) if rr else 1.0), worst, len(rr)
 
 
+def graph_runner(g, cfg, board, PL):
+    """The resident graph (onnx_graph) up to the six head convolutions: a callable x -> outputs."""
+    from opentpu import onnx_graph as OG, resident as RS
+    heads = [n.inputs[0] for n in g.nodes if n.op == "Reshape" and n.name.startswith("/model.23/")
+             and n.inputs[0].endswith("Conv_output_0")]
+    t0 = time.time()
+    lo = OG.build(g, cfg, outputs=heads)
+    pl = lo.plan
+    progs = [(op.name, op.prog) for op in pl.ops]
+    print(f"resident graph: {len(pl.ops)} device ops, DRAM image {pl.size / 2**20:.1f} MiB, "
+          f"{sum(len(p) for _, p in progs)} instructions, built in {time.time() - t0:.1f}s; "
+          + ", ".join(f"{k.strip()} {v}" for k, v in lo.placed.items()), flush=True)
+    for k, v in lo.placed.items():
+        PL.device(k.strip(), v)
+    tail = sorted({n.op for n in g.nodes if n.name not in OG.needed(g, heads)})
+    PL.host(f"end-to-end head decode after the six head convolutions ({', '.join(tail)})", "compute",
+            "box / score decode and top-300: onnx_graph has no lowering for them yet")
+    img = pl.image(pl.size, cfg.D)
+    ib = pl.inputs[lo.inp]
+    stats = {"card_s": [], "dev_s": [], "tail_s": [], "cycles": []}
+    chain = None
+    if board is not None:
+        board.write(0, img)
+        chain = RS.ChainPlan(board, progs, -(-(pl.size + (1 << 20)) // 4096) * 4096)
+        print(f"image written, chain prepared: {chain.stats}", flush=True)
+        khz = board.info().get("core_khz") or 133333
+
+    def run(x):
+        OG.put_input(lo, img, x)
+        t = time.time()
+        vals = {}
+        if board is None:
+            out = pl.run_isa(cfg, img)
+            for name, v in lo.outputs.items():
+                vals[name] = OG.read_output(pl, out, v)
+        else:
+            board.write(ib.addr, img[ib.addr:ib.addr + ib.nbytes])
+            st = chain.run(board)
+            stats["card_s"].append(st["cycles"] / khz / 1e3)
+            stats["cycles"].append(st["cycles"])
+            for name, v in lo.outputs.items():
+                b = v.buf
+                buf = np.zeros(b.addr + b.nbytes, np.uint8)
+                buf[b.addr:] = board.read(b.addr, b.nbytes)
+                vals[name] = OG.read_output(pl, buf, v)
+        t1 = time.time()
+        out = OG.host_tail(g, lo, vals)
+        stats["dev_s"].append(t1 - t)
+        stats["tail_s"].append(time.time() - t1)
+        return out
+    run.stats = stats
+    return run
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("model")
@@ -88,6 +142,9 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--out")
+    ap.add_argument("--graph", action="store_true",
+                    help="isa / board: the whole graph up to the six head convolutions resident on the device "
+                         "(opentpu/onnx_graph.py, one chained run a frame); the end-to-end head's decode and top-k on the host")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args()
@@ -105,7 +162,7 @@ def main() -> int:
 
     g = O.load(a.model)
     sess = ort.InferenceSession(a.model, providers=["CPUExecutionProvider"])
-    board = dr = ecc0 = None
+    board = dr = ecc0 = gr = None
     if a.backend in ("isa", "board"):
         if a.backend == "isa":
             from opentpu.isasim import lean_config
@@ -118,9 +175,13 @@ def main() -> int:
             cfg = device_config(info)
             ecc0 = memcal.ecc(board.t)
             print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
-        dr = OD.DeviceRun(g, OD.Launcher(cfg, board))
-        dr.placement(PL)                                # --strict-fpga: refused here, before any run
-        hooks = dr.hooks()
+        if a.graph:
+            gr = graph_runner(g, cfg, board, PL)
+            hooks = None
+        else:
+            dr = OD.DeviceRun(g, OD.Launcher(cfg, board))
+            dr.placement(PL)                            # --strict-fpga: refused here, before any run
+            hooks = dr.hooks()
     else:
         PL.host(f"the whole graph ({a.backend}, float reference)", "check", "no device involved")
         hooks = None
@@ -141,7 +202,7 @@ def main() -> int:
             ld, bd = lr, br
         else:
             t_f = time.time()
-            out = O.run(g, x, hooks=hooks)
+            out = gr(x) if gr is not None else O.run(g, x, hooks=hooks)
             frame_s.append(time.time() - t_f)
             ld, bd = out[g.outputs[0]], out[g.outputs[1]]
         dref, ddev = decode(lr[0], br[0]), decode(ld[0], bd[0])
@@ -199,6 +260,15 @@ def main() -> int:
         e1 = memcal.ecc(board.t)
         from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
         check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
+    if gr is not None and frame_s:
+        st = gr.stats
+        n = len(frame_s)
+        w = float(np.median(frame_s[1:] if n > 1 else frame_s))
+        c = float(np.median(st["card_s"][1:] if n > 1 else st["card_s"])) if st["card_s"] else 0.0
+        print(f"TIMING resident graph: frame wall median {w * 1e3:.0f} ms (input write + one chained run + six head reads + "
+              f"host decode), card busy {c * 1e3:.0f} ms" + (f" = {100 * c / w:.0f} % of the wall" if c else "") +
+              f"; device part {np.median(st['dev_s']) * 1e3:.0f} ms, host decode {np.median(st['tail_s']) * 1e3:.0f} ms",
+              flush=True)
     if frame_s and dr is not None:
         n = len(frame_s)
         R = dr.L.R
@@ -231,7 +301,7 @@ def main() -> int:
         commit = "unknown"
     print("=== FPGA-ONLY AUDIT (operator counts; see opentpu/strict.py audit)\n" + ST.audit_text(ST.audit(
         PL, "yolo26n (HF export, end-to-end head)", ST.CARD_BUILD or "NOT READ FROM A CARD (ISA run; reference build 16b4564a-lean, CFG 81dc3958)", commit,
-        cycles=dr.L.cycles if dr is not None else 0,
+        cycles=dr.L.cycles if dr is not None else (sum(gr.stats["cycles"]) if gr is not None else 0),
         ecc=e1 if board is not None else None,
         reference=f"onnxruntime: max |dp| {max(dps):.4f}, logits cosine min {min(cosl):.5f}")), flush=True)
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
