@@ -1,0 +1,17 @@
+#!/bin/bash
+# Claude: Whisper large-v3-turbo with the encoder as one resident graph on the card (tools/whisper_card.py --graph,
+# opentpu/whisper_graph.py: features written once, one chained run, the output read once), the decoder through torchdev
+# as in the bench's whisper section (int8 hi + lo weights, --strict-fpga). Checks: encoder cos vs fp32 over the speech's
+# rows, the transcript vs fp32, ECC. No bitstream load, no rescan.
+set -u
+exec 9>/tmp/claude_run.lock
+[ -n "${CLAUDE_LOCK_HELD:-}" ] || flock -n 9 || { echo "== another run is using the card: wait for it"; exit 75; }
+R=$HOME/openTPU_BitNET; P=$HOME/claude_venv/bin/python; M=$HOME/models/whisper-large-v3-turbo
+cd "$R" || exit 1
+echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); Whisper encoder graph"
+export PYTHONPATH=$R
+timeout 7200 "$P" tools/whisper_card.py "$M" --audio "$M/speech.wav" --new 64 --wsplit --graph --strict-fpga "$@" 2>&1 \
+  | grep -v -E "^\[transformers\]|Loading weights|encoder layer" | tail -45
+rc=${PIPESTATUS[0]}
+echo "== $(date +%T) DONE rc $rc"
+exit $rc

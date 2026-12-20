@@ -48,6 +48,43 @@ def cosine(a, b) -> float:
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
 
 
+def encoder_graph(a, m, feat, runner, board, cov):
+    """The encoder as one resident graph: built, compiled, its image written, one chained run, the output read."""
+    import torch
+    from opentpu import resident as RS
+    from opentpu.whisper_graph import Encoder
+    t0 = time.time()
+    sd = {k: v.detach().numpy() for k, v in m.state_dict().items() if k.startswith("model.encoder.")}
+    e = Encoder(runner.cfg, sd, wsplit=a.wsplit, frames=int(feat.shape[2]))
+    words = RS.compile_words(runner.cfg, e.g.ops)
+    img = e.g.image()
+    e.put(img, feat[0].numpy())
+    t1 = time.time()
+    print(f"encoder graph: {len(e.g.ops)} programs, {sum(len(w) for w in words) // 8} instructions, image "
+          f"{len(img) / 2**20:.0f} MiB (weights {'int8 hi + lo' if a.wsplit else 'int8'}); built and compiled in "
+          f"{t1 - t0:.1f} s", flush=True)
+    if board is None:
+        out, n = RS.run_isa(runner.cfg, e.g.compile(), img)
+        y = e.read(out)
+    else:
+        board.write(0, img)
+        at = -(-(len(img) + (1 << 20)) // 4096) * 4096
+        ch = RS.ChainPlan(board, None, at, words=words)
+        t2 = time.time()
+        st = ch.run(board, timeout=1200.0)
+        t3 = time.time()
+        khz = board.info().get("core_khz") or 133333
+        o = e.out
+        buf = np.zeros(o.addr + o.nbytes, np.uint8)
+        buf[o.addr:] = board.read(o.addr, o.nbytes)
+        y = e.g.read(buf, o)
+        print(f"TIMING encoder graph: image write {t2 - t1:.1f} s, chained run {t3 - t2:.1f} s ({ch.stats['runs']} "
+              f"segment(s)), card busy {st['cycles'] / khz / 1e3:.1f} s = {100 * st['cycles'] / khz / 1e3 / max(t3 - t2, 1e-9):.0f} % "
+              f"of the run, {e.macs / 1e12:.2f} TMAC = {e.macs / (st['cycles'] / khz / 1e3) / 1e9:.0f} GMAC/s", flush=True)
+    cov.add("device", "encoder graph (resident: convs, layer norms, attention, MLPs)", e.macs)
+    return torch.from_numpy(np.ascontiguousarray(y, np.float32))[None]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("model")
@@ -57,6 +94,9 @@ def main(argv=None) -> int:
     ap.add_argument("--language", default="en")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--wsplit", action="store_true", help="int8 hi + lo weight halves (about 16-bit weights)")
+    ap.add_argument("--graph", action="store_true",
+                    help="the encoder as one resident graph (opentpu/whisper_graph.py: one chained run), the decoder "
+                         "through torchdev as before")
     ap.add_argument("--profile-layers", type=int, default=0,
                     help="timing only: the encoder's first N layers on the device under cProfile, the Runner's "
                          "compile / device / bytes split and the top host functions; no checks")
@@ -188,7 +228,10 @@ def main(argv=None) -> int:
         st.enter_context(TD.host_counter(cov))
         st.enter_context(TD.device_ops(runner, cov, min_elems=1))
         t0 = tl[0] = time.time()
-        enc = m.model.encoder(feat).last_hidden_state
+        if a.graph:
+            enc = encoder_graph(a, m, feat, runner, board, cov)
+        else:
+            enc = m.model.encoder(feat).last_hidden_state
         t_enc = time.time() - t0
         t0 = time.time()
         from transformers.modeling_outputs import BaseModelOutput

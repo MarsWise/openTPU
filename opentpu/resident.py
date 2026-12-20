@@ -51,7 +51,7 @@ class DT:
 # ---------------------------------------------------------------- kernels (fixed addresses)
 @ol.jit
 def dense_k(x, w, b, y, M: int, K: int, act: str = "none", view_rows: int = 0,
-            taps: tuple = ()):
+            taps: tuple = (), wlo=None):
     """y [M, N] = act(x [M, K] @ w^T + b): x loaded into a zero [R, Kp] tile (K padded to
     whole blocks: no over-read in the quantized operand), N in tiles of NC, K in ranges that
     fit ACT RAM. taps (a convolution's row offsets): x is the padded input [rows, C] and an
@@ -89,6 +89,8 @@ def dense_k(x, w, b, y, M: int, K: int, act: str = "none", view_rows: int = 0,
                 k1 = min(Kp, k0 + KC)
                 q = ol.quantize(xt[0:n, k0:k1])
                 ol.dot(q, w[c0:c0 + c, k0:k1], acc=yt)
+                if wlo is not None:                 # int8 hi + lo weights (~16 bits): a second
+                    ol.dot(q, wlo[c0:c0 + c, k0:k1], acc=yt)   # MM on the same operand
                 del q
             if act != "none":
                 yt.set(E.UNARY[act](yt))
@@ -220,22 +222,39 @@ class Graph:
     def op(self, name: str, kernel, **args) -> None:
         self.ops.append((name, kernel, args))
 
+    def weight_split(self, w: np.ndarray) -> tuple:
+        """[N, K] float -> (hi, lo) MX int8 weights whose sum is w to ~16 bits (conv.split_weight)."""
+        from .kernels.conv import split_weight
+        from .kernels.linear import pack_weight
+        p = pack_weight(np.asarray(w, np.float32), self.D)
+        out = []
+        for m in split_weight(p, self.D):
+            q, sc = Q.quantize_mxu(m, "int8", self.D)
+            out.append(QTensor.weight(self.const(q), self.const(sc), p.shape[0], p.shape[1], "int8",
+                                      self.D))
+        return tuple(out)
+
     def linear(self, x: DT, w: np.ndarray, b: np.ndarray | None, y: DT | None = None,
-               act: str = "none", name: str = "linear") -> DT:
+               act: str = "none", name: str = "linear", wsplit: bool = False) -> DT:
         N = w.shape[0]
         y = y or self.tensor(x.L, N)
         b = np.zeros(N, np.float32) if b is None else b
-        wt, bt = self.weight(w), self.vec(b)
+        wlo = None
+        if wsplit:
+            (wt, wlo), bt = self.weight_split(w), self.vec(b)
+        else:
+            wt, bt = self.weight(w), self.vec(b)
         ch = [(r, min(x.L, r + LINEAR_ROWS)) for r in range(0, x.L, LINEAR_ROWS)]
         for i, (r0, r1) in enumerate(ch):       # many rows: a program per row block (IMEM;
             self.op(name if len(ch) == 1 else f"{name}.{i}", dense_k,   # SmolVLA base's vision
                     x=x.rows(r0, r1), w=wt, b=bt, y=y.rows(r0, r1),     # fc1 over 1024 rows was
-                    M=r1 - r0, K=x.C, act=act)                          # 8707 instructions)
+                    M=r1 - r0, K=x.C, act=act,                          # 8707 instructions)
+                    **({"wlo": wlo} if wlo is not None else {}))
         return y
 
     def conv1d(self, x: DT, w: np.ndarray, b: np.ndarray | None, stride: int = 1,
                pad: int = 0, y: DT | None = None, ypad: int = 2, act: str = "none",
-               name: str = "conv1d", dilation: int = 1) -> DT:
+               name: str = "conv1d", dilation: int = 1, wsplit: bool = False) -> DT:
         """w [Cout, Cin, k]; x's pad >= pad (its border rows are the zero padding). dilation > 1
         (stride 1): each output row's k taps loaded dilation rows apart (dense_k's taps)."""
         Cout, Cin, k = w.shape
@@ -263,13 +282,18 @@ class Graph:
         view = Tensor(x.addr + 4 * ((x.pad - pad) * Cin), (Lo, k * Cin), (stride * Cin, 1))
         wk = np.ascontiguousarray(w.transpose(0, 2, 1).reshape(Cout, k * Cin))
         b = np.zeros(Cout, np.float32) if b is None else b
-        wt, bt = self.weight(wk), self.vec(b)
+        wlo = None
+        if wsplit:
+            (wt, wlo), bt = self.weight_split(wk), self.vec(b)
+        else:
+            wt, bt = self.weight(wk), self.vec(b)
         ch = [(r, min(Lo, r + LINEAR_ROWS)) for r in range(0, Lo, LINEAR_ROWS)]
         for i, (r0, r1) in enumerate(ch):       # many rows: a program per row block (IMEM;
             v = view if len(ch) == 1 else Tensor(view.base + 4 * r0 * stride * Cin,  # Kokoro's
                                                  (r1 - r0, k * Cin), (stride * Cin, 1))  # 7321)
             self.op(name if len(ch) == 1 else f"{name}.{i}", dense_k, x=v, w=wt, b=bt,
-                    y=y.rows(r0, r1), M=r1 - r0, K=k * Cin, act=act)
+                    y=y.rows(r0, r1), M=r1 - r0, K=k * Cin, act=act,
+                    **({"wlo": wlo} if wlo is not None else {}))
         return y
 
     def conv_transpose1d(self, x: DT, w: np.ndarray, b: np.ndarray | None, stride: int,
@@ -1178,12 +1202,13 @@ ATTN_QBLOCK_RUNS = 288
 def _attn_op():
     def attention(self, q: DT, k: DT, v: DT, H: int, KVH: int, dh: int, groups,
                   scale: float | None = None, o: DT | None = None, per_prog: int = 4,
-                  name: str = "attn") -> DT:
+                  name: str = "attn", kv_at: int | None = None) -> DT:
         """Masked GQA attention as programs of `per_prog` row groups each (every program
         quantizes the keys again: the scratch is its own)."""
         from .kernels.sdpa import kv_words
         o = o or self.tensor(q.L, H * dh)
-        kv = self.alloc(4 * kv_words(KVH, k.L, dh, self.D))
+        # (kv_at: a scratch shared by attentions run one after another: Whisper's 32 encoder layers)
+        kv = self.alloc(4 * kv_words(KVH, k.L, dh, self.D)) if kv_at is None else kv_at
         kvt = Tensor(kv, (kv_words(KVH, k.L, dh, self.D),), (1,))
         groups = [tuple(int(x) for x in gr) for gr in groups]
         sc = dh ** -0.5 if scale is None else scale
