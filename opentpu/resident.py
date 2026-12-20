@@ -190,13 +190,33 @@ class Graph:
         v = np.asarray(v, np.float32).reshape(-1)
         return Tensor(self.const(v), (v.size,), (1,))
 
-    def weight(self, w: np.ndarray) -> QTensor:
-        """[N, K] float -> MX int8 rows (K padded to whole blocks) in the image."""
+    # Graph.qcache = {}: the quantized weights kept across graphs, keyed by the source array's id (the array kept in
+    # the entry too, so the id cannot be reused): a graph built again over the same weights (d3's questions) does not
+    # quantize them again. None (default): no cache.
+    qcache = None
+
+    def _quantized(self, w, split: bool):
+        key = (id(w), split, self.D)
+        c = Graph.qcache
+        if c is not None and key in c and c[key][0] is w:
+            return c[key][1]
         from .kernels.linear import pack_weight
         p = pack_weight(np.asarray(w, np.float32), self.D)
-        q, sc = Q.quantize_mxu(p, "int8", self.D)
-        return QTensor.weight(self.const(q), self.const(sc), p.shape[0], p.shape[1], "int8",
-                              self.D)
+        if split:
+            from .kernels.conv import split_weight
+            parts = [Q.quantize_mxu(m, "int8", self.D) for m in split_weight(p, self.D)]
+        else:
+            parts = [Q.quantize_mxu(p, "int8", self.D)]
+        r = (parts, p.shape)
+        if c is not None:
+            c[key] = (w, r)
+        return r
+
+    def weight(self, w: np.ndarray) -> QTensor:
+        """[N, K] float -> MX int8 rows (K padded to whole blocks) in the image."""
+        (q, sc), = (r := self._quantized(w, False))[0]
+        n, k = r[1]
+        return QTensor.weight(self.const(q), self.const(sc), n, k, "int8", self.D)
 
     def image(self, size: int | None = None) -> np.ndarray:
         img = np.zeros(size or -(-self.top // ALIGN) * ALIGN, np.uint8)
@@ -224,15 +244,8 @@ class Graph:
 
     def weight_split(self, w: np.ndarray) -> tuple:
         """[N, K] float -> (hi, lo) MX int8 weights whose sum is w to ~16 bits (conv.split_weight)."""
-        from .kernels.conv import split_weight
-        from .kernels.linear import pack_weight
-        p = pack_weight(np.asarray(w, np.float32), self.D)
-        out = []
-        for m in split_weight(p, self.D):
-            q, sc = Q.quantize_mxu(m, "int8", self.D)
-            out.append(QTensor.weight(self.const(q), self.const(sc), p.shape[0], p.shape[1], "int8",
-                                      self.D))
-        return tuple(out)
+        parts, (n, k) = self._quantized(w, True)
+        return tuple(QTensor.weight(self.const(q), self.const(sc), n, k, "int8", self.D) for q, sc in parts)
 
     def linear(self, x: DT, w: np.ndarray, b: np.ndarray | None, y: DT | None = None,
                act: str = "none", name: str = "linear", wsplit: bool = False) -> DT:

@@ -60,11 +60,83 @@ class _Once:
         return False
 
 
+class GraphQuestions:
+    """--graph: a question = its prompt's embedding rows written, one chained run of the resident graph
+    (opentpu/qwen35_graph.py, rows = --graph-rows, the prompt's nk keys), its 255 code logits read."""
+
+    def __init__(self, d, runner, board, rows, cov):
+        from opentpu import resident as RS
+        self.d, self.cfg, self.board, self.L, self.cov = d, runner.cfg, board, rows, cov
+        self.cache, self.cycles, self.written = {}, 0, False
+        m = d.model
+        self.sd = {k: np.ascontiguousarray(v.detach().numpy(), np.float32) for k, v in m.state_dict().items()}
+        RS.Graph.qcache = {}                    # the weights quantized once over the questions' graphs
+        self.ro = d.readout.weight.detach().numpy()
+        self.params = sum(v.size for k, v in self.sd.items() if k.endswith("weight") and "embed" not in k and v.ndim == 2)
+
+    def logits(self, ids, n_options):
+        import torch
+        from opentpu import qwen35_graph as QG, resident as RS
+        nk = len(ids)
+        if nk > self.L:
+            raise ValueError(f"a prompt of {nk} tokens: --graph-rows {self.L}")
+        t0 = time.time()
+        e = QG.Encoder(self.cfg, self.sd, self.d.model.config, self.L, nk, readout=self.ro, chunk=getattr(self, "chunk", None))
+        self.chunk = e.chunk
+        keys = [(id(k), repr(sorted(a.items(), key=lambda kv: kv[0]))) for _, k, a in e.g.ops]
+        todo = [i for i, k in enumerate(keys) if k not in self.cache]
+        if todo:
+            ws = RS.compile_words(self.cfg, [e.g.ops[i] for i in todo])
+            for i, w in zip(todo, ws):
+                self.cache[keys[i]] = w
+        words = [self.cache[k] for k in keys]
+        t1 = time.time()
+        with torch.no_grad():
+            emb = self.d.model.embed_tokens(torch.tensor([ids]))[0].float().numpy()
+        img = e.g.image() if not self.written else None
+        if self.board is None:
+            img = e.g.image()
+            e.put(img, emb)
+            out, _ = RS.run_isa(self.cfg, e.g.compile(), img)
+            z = e.g.read(out, e.logits)[0]
+            st = {"cycles": 0}
+        else:
+            if not self.written:
+                e.put(img, emb)
+                self.board.write(0, img)
+                self.written = True
+                self.at = -(-(len(img) + (1 << 20)) // 4096) * 4096
+            else:
+                self.board.write(e.x.addr, np.ascontiguousarray(emb, np.float32).view(np.uint8).reshape(-1))
+            t2 = time.time()
+            ch = RS.ChainPlan(self.board, None, self.at, words=words)
+            t3 = time.time()
+            st = ch.run(self.board)
+            t4 = time.time()
+            lo = e.logits
+            buf = np.zeros(lo.addr + lo.nbytes, np.uint8)
+            buf[lo.addr:] = self.board.read(lo.addr, lo.nbytes)
+            z = e.g.read(buf, lo)[0]
+            khz = self.board.info().get("core_khz") or 133333
+            print(f"   graph: {len(words)} programs ({len(todo)} compiled now) in {t1 - t0:.1f} s, write {t2 - t1:.2f} s, "
+                  f"chain {t3 - t2:.2f} s, run {t4 - t3:.2f} s (card busy {st['cycles'] / khz / 1e3:.2f} s)", flush=True)
+        self.cycles += int(st.get("cycles") or 0)
+        self.cov.add("device", "d3 backbone + readout (resident graph)", self.params * nk)
+        zz = torch.from_numpy(np.asarray(z, np.float32).copy())
+        zz[n_options:] = -torch.inf
+        return zz
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("d3")
     ap.add_argument("--backend", default="board", choices=("isa", "board"))
     ap.add_argument("--dev", default="/dev/xdma0")
+    ap.add_argument("--graph", action="store_true",
+                    help="the backbone and the readout as one resident graph a question (opentpu/qwen35_graph.py): the "
+                         "weights written once, the programs compiled once (a question's own attention / readout ones "
+                         "again), one chained run a question")
+    ap.add_argument("--graph-rows", type=int, default=128, help="--graph: the graph's rows (prompts up to this long)")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args(argv)
@@ -103,8 +175,11 @@ def main(argv=None) -> int:
         print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
         runner = TD.Runner("board", cfg=device_config(info), board=board)
     cov = TD.Coverage()
-    d.to_device(runner, cov)
-    print(f"{d.device_layers} Gated DeltaNet layers on the device", flush=True)
+    if a.graph:
+        gq = GraphQuestions(d, runner, board, a.graph_rows, cov)
+    else:
+        d.to_device(runner, cov)
+        print(f"{d.device_layers} Gated DeltaNet layers on the device", flush=True)
     ans = {}
     t0 = time.time()
     for state, qs in REQUESTS:
@@ -115,7 +190,10 @@ def main(argv=None) -> int:
             ops = contextlib.ExitStack()        # (the counted region: the layers and the readout, not the input tables)
             ops.enter_context(TD.host_counter(cov))
             ops.enter_context(TD.device_ops(runner, cov, min_elems=1))
-            z = d.logits(ids, n, _Once(ops))
+            if a.graph:
+                z = gq.logits(ids, n)
+            else:
+                z = d.logits(ids, n, _Once(ops))
             ans[qid] = d.answer(q, z)
             c = float(np.dot(z[:n].double(), zr[:n].double()) / (z[:n].double().norm() * zr[:n].double().norm()))
             check(c > 0.99, f"{qid}: option logits close to fp32", f"cos {c:.5f}; {len(ids)} tokens, {time.time() - t1:.1f} s")
@@ -133,7 +211,8 @@ def main(argv=None) -> int:
         from opentpu.host.memcal import ECC_CHECK as _ECC_CHECK, ecc_ok as _ecc_ok
         check(_ecc_ok(ecc0, e1), _ECC_CHECK, f"{ecc0} -> {e1}")
     print(PL.report(), flush=True)
-    ST.audit_print(PL, "d3-edge decisions (Qwen3.5-0.8B non-causal + code readout)", cycles=runner.cycles,
+    ST.audit_print(PL, "d3-edge decisions (Qwen3.5-0.8B non-causal + code readout)",
+                   cycles=runner.cycles + (gq.cycles if a.graph else 0),
                    reference=f"fp32 host, {len(ans)} questions")
     print(f"RESULT: {'PASS' if not fails else 'FAIL'} ({fails} failed)", flush=True)
     return 1 if fails else 0
