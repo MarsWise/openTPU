@@ -1,5 +1,29 @@
 # Nextgen implementation progress
 
+## Resident ONNX graphs (ResNet, YOLO26n); DDR keep-out 8 build; row 0 explained (2026-12-20)
+
+- **opentpu/onnx_graph.py (ISA SIMULATED):** an exported ONNX CNN lowered into cnngraph's
+  resident plan -- every tensor at a fixed DRAM address, one program an op, one chained run a
+  frame; the host writes the input rows and reads the outputs, nothing between. Conv (+ fused
+  Relu / SiLU), residual Add (+ Relu as the conv epilogue's `post`), strided MaxPool, nearest x2
+  Resize, Concat (producers write the slices), channel Slice / Split (views; copied for a conv),
+  GlobalAveragePool, Flatten, Gemm, and YOLO26's position-sensitive attention block (q / k / v
+  copies, resident.Graph.attention's flash programs). Anything else: NotImplementedError (no host
+  fallback). tests/test_onnx_graph.py: a TinyResNet cos 0.99998, a C2PSA block cos 0.99955.
+- **YOLO26n (SOFTWARE VERIFIED, lowering):** up to the six head convolutions, 160 device ops,
+  58432 instructions, 105 MiB image; the end-to-end head's decode / top-300 stay on the host
+  (`yolo26_card.py --graph`; strict refuses that host step). Card runs: r8_resnet_graph.sh,
+  r8_yolo26_graph.sh.
+- **torchdev per-launch overhead:** the program-cache hit path measured 0.47 ms (not the 2.6 ms
+  estimated on 12-19): the remaining host time is in the PyTorch wrappers; resident graphs are
+  the way to ~90 %, not a general Runner change.
+- **r8_build_ddrk8.cmd:** 61eee804-ddrfloor with the DDR3 PHY keep-out 8 columns wide (the only
+  change). Not built yet (Vivado on the user's machine).
+- **Tacit-1.7B row 0 (SOFTWARE VERIFIED, emulation):** the int8 weights' accumulated error, not
+  the activations: weights exact 0.99974, activations exact 0.98582, all int8 0.98642; the head
+  alone exact 0.9893. Row 0 is a context-free flat distribution (p_top1 0.029). A device fix needs
+  ~16-bit weights (int8 hi + lo) at least for the head.
+
 ## Bonsai 1-bit without BIN; Cactus Needle 3 on the device; llm_card hf / bonsai2 (2026-11-29)
 
 - **Bonsai 1-bit (ISA SIMULATED):** every MLX affine group of Bonsai-1.7B-mlx-1bit (197 tensors)
