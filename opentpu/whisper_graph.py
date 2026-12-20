@@ -137,7 +137,7 @@ class Decoder:
         pos = g.tensor(Tmax, d)
         g.consts.append((pos.addr, np.ascontiguousarray(w("embed_positions.weight")[:Tmax])))
         tok = g.tensor(1, d)
-        x, h, q, o, t1 = (g.tensor(1, d) for _ in range(5))
+        x, h, q, o, t1, kt, vt = (g.tensor(1, d) for _ in range(7))
         f = g.tensor(1, w("layers.0.fc1.weight").shape[0])
         logits = g.tensor(1, V)
         m0, m1 = np.zeros((1, V), np.float32), np.zeros((1, V), np.float32)
@@ -170,8 +170,12 @@ class Decoder:
             ln = lambda key, nm: g.layer_norm(x, *lnw[i, key], eps, y=h, name=f"s{i}.{nm}")
             ln("self_attn_layer_norm", "ln1")
             lin(h, (i, "self_attn", "q"), q, name=f"s{i}.q")
-            lin(h, (i, "self_attn", "k"), RS.DT(self.Kc[i].addr + 4 * t * d, 1, d), name=f"s{i}.k")
-            lin(h, (i, "self_attn", "v"), RS.DT(self.Vc[i].addr + 4 * t * d, 1, d), name=f"s{i}.v")
+            # k / v into fixed rows, then copied into the cache's row t: the projections' programs are the same at
+            # every step (compiled once), only the two small copies are a step's own
+            lin(h, (i, "self_attn", "k"), kt, name=f"s{i}.k")
+            lin(h, (i, "self_attn", "v"), vt, name=f"s{i}.v")
+            g.copy_view(kt.rows(), RS.DT(self.Kc[i].addr + 4 * t * d, 1, d).rows(), name=f"s{i}.kc")
+            g.copy_view(vt.rows(), RS.DT(self.Vc[i].addr + 4 * t * d, 1, d).rows(), name=f"s{i}.vc")
             g.attention(q, RS.DT(self.Kc[i].addr, t + 1, d), RS.DT(self.Vc[i].addr, t + 1, d), H=H, KVH=H, dh=dh,
                         groups=[(0, 1, t + 1)], scale=dh ** -0.5, o=o, name=f"s{i}.attn", kv_at=skv)
             lin(o, (i, "self_attn", "out"), t1, name=f"s{i}.out")
