@@ -432,9 +432,11 @@ def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
     return Lowered(pl, inp, outs, placed)
 
 
-def build(g: O.Graph, cfg, wsplit: bool = False, outputs=None) -> Lowered:
-    """lower, layout, compile (one program an op)."""
+def build(g: O.Graph, cfg, wsplit: bool = False, outputs=None, extend=None) -> Lowered:
+    """lower, extend(lo) (appended device ops), layout, compile (one program an op)."""
     lo = lower(g, cfg.D, wsplit, outputs)
+    if extend is not None:
+        extend(lo)
     size = lo.plan.layout(cfg.D)
     _expand_attention(lo.plan, cfg)
     if size > cfg.DRAM_BYTES:

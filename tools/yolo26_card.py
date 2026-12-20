@@ -80,13 +80,15 @@ def compare(ref, dev, thr=0.25):
     return (hit / len(rr) if rr else 1.0), worst, len(rr)
 
 
-def graph_runner(g, cfg, board, PL):
-    """The resident graph (onnx_graph) up to the six head convolutions: a callable x -> outputs."""
+def graph_runner(g, cfg, board, PL, host_head: bool = False):
+    """The resident graph (onnx_graph) up to the six head convolutions, then (default) the end-to-end head on the
+    device too (kernels/yolo26_head.py: decode, top-300, row gather): a callable x -> outputs."""
     from opentpu import onnx_graph as OG, resident as RS
+    from opentpu.kernels import yolo26_head as YH
     heads = [n.inputs[0] for n in g.nodes if n.op == "Reshape" and n.name.startswith("/model.23/")
              and n.inputs[0].endswith("Conv_output_0")]
     t0 = time.time()
-    lo = OG.build(g, cfg, outputs=heads)
+    lo = OG.build(g, cfg, outputs=heads, extend=None if host_head else YH.extend)
     pl = lo.plan
     progs = [(op.name, op.prog) for op in pl.ops]
     print(f"resident graph: {len(pl.ops)} device ops, DRAM image {pl.size / 2**20:.1f} MiB, "
@@ -94,9 +96,12 @@ def graph_runner(g, cfg, board, PL):
           + ", ".join(f"{k.strip()} {v}" for k, v in lo.placed.items()), flush=True)
     for k, v in lo.placed.items():
         PL.device(k.strip(), v)
-    tail = sorted({n.op for n in g.nodes if n.name not in OG.needed(g, heads)})
-    PL.host(f"end-to-end head decode after the six head convolutions ({', '.join(tail)})", "compute",
-            "box / score decode and top-300: onnx_graph has no lowering for them yet")
+    if host_head:
+        tail = sorted({n.op for n in g.nodes if n.name not in OG.needed(g, heads)})
+        PL.host(f"end-to-end head decode after the six head convolutions ({', '.join(tail)})", "compute",
+                "--host-head")
+    else:
+        PL.host("logits / pred_boxes: the [300, 96] head rows read and split into columns", "io")
     img = pl.image(pl.size, cfg.D)
     ib = pl.inputs[lo.inp]
     stats = {"card_s": [], "dev_s": [], "tail_s": [], "cycles": []}
@@ -114,7 +119,7 @@ def graph_runner(g, cfg, board, PL):
         if board is None:
             out = pl.run_isa(cfg, img)
             for name, v in lo.outputs.items():
-                vals[name] = OG.read_output(pl, out, v)
+                vals[name] = OG.read_output(pl, out, v) if host_head else pl.read(out, v)
         else:
             board.write(ib.addr, img[ib.addr:ib.addr + ib.nbytes])
             st = chain.run(board)
@@ -124,9 +129,13 @@ def graph_runner(g, cfg, board, PL):
                 b = v.buf
                 buf = np.zeros(b.addr + b.nbytes, np.uint8)
                 buf[b.addr:] = board.read(b.addr, b.nbytes)
-                vals[name] = OG.read_output(pl, buf, v)
+                vals[name] = OG.read_output(pl, buf, v) if host_head else pl.read(buf, v)
         t1 = time.time()
-        out = OG.host_tail(g, lo, vals)
+        if host_head:
+            out = OG.host_tail(g, lo, vals)
+        else:
+            rows = vals["head"].reshape(-1, YH.TC)
+            out = {g.outputs[0]: rows[None, :, :lo.ncls].copy(), g.outputs[1]: rows[None, :, lo.ncls:lo.ncls + 4].copy()}
         stats["dev_s"].append(t1 - t)
         stats["tail_s"].append(time.time() - t1)
         return out
@@ -144,7 +153,9 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument("--graph", action="store_true",
                     help="isa / board: the whole graph up to the six head convolutions resident on the device "
-                         "(opentpu/onnx_graph.py, one chained run a frame); the end-to-end head's decode and top-k on the host")
+                         "(opentpu/onnx_graph.py, one chained run a frame) and the end-to-end head on the device "
+                         "(kernels/yolo26_head.py)")
+    ap.add_argument("--host-head", action="store_true", help="--graph: the head's decode / top-300 on the host instead")
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args()
@@ -176,7 +187,7 @@ def main() -> int:
             ecc0 = memcal.ecc(board.t)
             print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
         if a.graph:
-            gr = graph_runner(g, cfg, board, PL)
+            gr = graph_runner(g, cfg, board, PL, host_head=a.host_head)
             hooks = None
         else:
             dr = OD.DeviceRun(g, OD.Launcher(cfg, board))
@@ -266,7 +277,7 @@ def main() -> int:
         w = float(np.median(frame_s[1:] if n > 1 else frame_s))
         c = float(np.median(st["card_s"][1:] if n > 1 else st["card_s"])) if st["card_s"] else 0.0
         print(f"TIMING resident graph: frame wall median {w * 1e3:.0f} ms (input write + one chained run + six head reads + "
-              f"host decode), card busy {c * 1e3:.0f} ms" + (f" = {100 * c / w:.0f} % of the wall" if c else "") +
+              f"host split / decode), card busy {c * 1e3:.0f} ms" + (f" = {100 * c / w:.0f} % of the wall" if c else "") +
               f"; device part {np.median(st['dev_s']) * 1e3:.0f} ms, host decode {np.median(st['tail_s']) * 1e3:.0f} ms",
               flush=True)
     if frame_s and dr is not None:
