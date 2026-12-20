@@ -88,3 +88,121 @@ class Encoder:
 
     def read(self, img: np.ndarray) -> np.ndarray:
         return self.g.read(img, self.out)
+
+
+class Decoder:
+    """Whisper's decoder as resident graphs over the encoder graph's output (left in DRAM): one "prep" graph run once
+    an utterance (every layer's cross-attention K / V from the encoder output, and their quantized keys), then a "step"
+    graph a token (its embedding row + position row added on the device, 4 layers with the self-attention K / V
+    cache in DRAM, the final norm, the logits [1, V] with the suppressed tokens masked, the argmax on the device).
+
+    Every graph allocates the same buffers and weights in the same order (base: past the encoder's image), so the
+    prep's K / V and the cache rows stay where the steps read them. sd: HF WhisperForConditionalGeneration names."""
+
+    def __init__(self, cfg, sd: dict, enc_out, base: int, t: int, Tmax: int = 448, prefix: str = "model.decoder.",
+                 suppress=(), begin_suppress=(), first: bool = False, wsplit: bool = True, eps: float = 1e-5,
+                 mode: str = "step"):
+        def w(n):
+            return np.asarray(sd[prefix + n], np.float32)
+
+        def b(n):
+            return np.asarray(sd[prefix + n], np.float32) if prefix + n in sd else None
+        emb = w("embed_tokens.weight")
+        V, d = emb.shape
+        layers = 0
+        while prefix + f"layers.{layers}.fc1.weight" in sd:
+            layers += 1
+        H = d // 64
+        dh = d // H
+        Lx = enc_out.L
+        g = RS.Graph(cfg, base=base)
+        self.g, self.V, self.d, self.layers, self.t, self.base = g, V, d, layers, t, base
+        W = (lambda a: g.weight_split(a)) if wsplit else (lambda a: (g.weight(a),))
+        P = {}
+        for i in range(layers):
+            p = f"layers.{i}."
+            for nm in ("self_attn", "encoder_attn"):
+                for pj in ("q", "k", "v", "out"):
+                    P[i, nm, pj] = (W(w(p + f"{nm}.{pj}_proj.weight")), b(p + f"{nm}.{pj}_proj.bias"))
+            P[i, "fc1"] = (W(w(p + "fc1.weight")), b(p + "fc1.bias"))
+            P[i, "fc2"] = (W(w(p + "fc2.weight")), b(p + "fc2.bias"))
+        P["head"] = (W(emb), None)
+        self.Kx = [g.tensor(Lx, d) for _ in range(layers)]
+        self.Vx = [g.tensor(Lx, d) for _ in range(layers)]
+        self.Kc = [g.tensor(Tmax, d) for _ in range(layers)]
+        self.Vc = [g.tensor(Tmax, d) for _ in range(layers)]
+        from .kernels.sdpa import kv_words
+        xkv = [g.alloc(4 * kv_words(H, Lx, dh, cfg.D)) for _ in range(layers)]
+        skv = g.alloc(4 * kv_words(H, Tmax, dh, cfg.D))
+        pos = g.tensor(Tmax, d)
+        g.consts.append((pos.addr, np.ascontiguousarray(w("embed_positions.weight")[:Tmax])))
+        tok = g.tensor(1, d)
+        x, h, q, o, t1 = (g.tensor(1, d) for _ in range(5))
+        f = g.tensor(1, w("layers.0.fc1.weight").shape[0])
+        logits = g.tensor(1, V)
+        m0, m1 = np.zeros((1, V), np.float32), np.zeros((1, V), np.float32)
+        m0[0, list(suppress)] = -3.0e38
+        m1[0, list(suppress)] = -3.0e38
+        m1[0, list(begin_suppress)] = -3.0e38
+        mk = [g.tensor(1, V), g.tensor(1, V)]
+        g.consts += [(mk[0].addr, m0), (mk[1].addr, m1)]
+        self.tok, self.logits = tok, logits
+
+        def lin(xx, key, y, act="none", name=""):
+            ws, bias = P[key]
+            bv = g.vec(np.zeros(y.C, np.float32) if bias is None else bias)
+            for r0 in range(0, xx.L, RS.LINEAR_ROWS):
+                r1 = min(xx.L, r0 + RS.LINEAR_ROWS)
+                g.op(f"{name}.{r0}", RS.dense_k, x=xx.rows(r0, r1), w=ws[0], b=bv, y=y.rows(r0, r1), M=r1 - r0,
+                     K=xx.C, act=act, **({"wlo": ws[1]} if len(ws) > 1 else {}))
+        lnw = {}
+        for i in range(layers):
+            for nm in ("self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm"):
+                lnw[i, nm] = (w(f"layers.{i}.{nm}.weight"), w(f"layers.{i}.{nm}.bias"))
+        lnw["post"] = (w("layer_norm.weight"), w("layer_norm.bias"))
+        # ---- prep: cross K / V and their quantized keys (ops named "p..." and "x{i}.kv...")
+        for i in range(layers):
+            lin(enc_out, (i, "encoder_attn", "k"), self.Kx[i], name=f"p{i}.k")
+            lin(enc_out, (i, "encoder_attn", "v"), self.Vx[i], name=f"p{i}.v")
+        # ---- a step at position t (the token's embedding row written into tok by the host)
+        g.add(tok, RS.DT(pos.addr + 4 * t * d, 1, d), y=x, name="s.pos")
+        for i in range(layers):
+            ln = lambda key, nm: g.layer_norm(x, *lnw[i, key], eps, y=h, name=f"s{i}.{nm}")
+            ln("self_attn_layer_norm", "ln1")
+            lin(h, (i, "self_attn", "q"), q, name=f"s{i}.q")
+            lin(h, (i, "self_attn", "k"), RS.DT(self.Kc[i].addr + 4 * t * d, 1, d), name=f"s{i}.k")
+            lin(h, (i, "self_attn", "v"), RS.DT(self.Vc[i].addr + 4 * t * d, 1, d), name=f"s{i}.v")
+            g.attention(q, RS.DT(self.Kc[i].addr, t + 1, d), RS.DT(self.Vc[i].addr, t + 1, d), H=H, KVH=H, dh=dh,
+                        groups=[(0, 1, t + 1)], scale=dh ** -0.5, o=o, name=f"s{i}.attn", kv_at=skv)
+            lin(o, (i, "self_attn", "out"), t1, name=f"s{i}.out")
+            g.add(x, t1, y=x, name=f"s{i}.res1")
+            ln("encoder_attn_layer_norm", "ln2")
+            lin(h, (i, "encoder_attn", "q"), q, name=f"s{i}.xq")
+            g.attention(q, self.Kx[i], self.Vx[i], H=H, KVH=H, dh=dh, groups=[(0, 1, Lx)], scale=dh ** -0.5, o=o,
+                        name=f"x{i}", kv_at=xkv[i])
+            lin(o, (i, "encoder_attn", "out"), t1, name=f"s{i}.xout")
+            g.add(x, t1, y=x, name=f"s{i}.res2")
+            ln("final_layer_norm", "ln3")
+            lin(h, (i, "fc1"), f, act="gelu", name=f"s{i}.fc1")
+            lin(f, (i, "fc2"), t1, name=f"s{i}.fc2")
+            g.add(x, t1, y=x, name=f"s{i}.res3")
+        g.layer_norm(x, *lnw["post"], eps, y=h, name="s.ln")
+        lin(h, "head", logits, name="s.head")
+        g.add(logits, mk[1 if first else 0], y=logits, name="s.mask")     # (first: the first generated token's)
+        self.am = g.argmax_rows(logits, name="s.argmax")
+        prep = [op for op in g.ops if op[0].startswith("p") or (op[0].startswith("x") and ".kv" in op[0])]
+        if mode == "prep":                  # (a short cross attention -- tests -- quantizes its keys in its query
+            g.ops = prep                    # programs: those stay in the steps)
+        else:
+            ids = {id(op) for op in prep}
+            g.ops = [op for op in g.ops if id(op) not in ids]
+        if g.top > cfg.DRAM_BYTES:
+            raise MemoryError(f"Whisper decoder graphs reach {g.top / 2**20:.0f} MiB, DRAM {cfg.DRAM_BYTES / 2**20:.0f} MiB")
+
+    def image(self) -> np.ndarray:
+        """The decoder's part of the DRAM image: bytes base .. top (the weights, positions, masks; zero buffers)."""
+        full = np.zeros(-(-self.g.top // 4096) * 4096, np.uint8)
+        for at, a in self.g.consts:
+            v = np.ascontiguousarray(a).view(np.uint8).reshape(-1)
+            full[at:at + v.size] = v
+        return full[self.base:]

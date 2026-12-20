@@ -82,7 +82,63 @@ def encoder_graph(a, m, feat, runner, board, cov):
               f"segment(s)), card busy {st['cycles'] / khz / 1e3:.1f} s = {100 * st['cycles'] / khz / 1e3 / max(t3 - t2, 1e-9):.0f} % "
               f"of the run, {e.macs / 1e12:.2f} TMAC = {e.macs / (st['cycles'] / khz / 1e3) / 1e9:.0f} GMAC/s", flush=True)
     cov.add("device", "encoder graph (resident: convs, layer norms, attention, MLPs)", e.macs)
+    encoder_graph.last = e
     return torch.from_numpy(np.ascontiguousarray(y, np.float32))[None]
+
+
+def decoder_graph(a, m, e, runner, board, cov, prompt, max_new):
+    """Greedy decoding with the decoder as resident graphs on the card: the prep (cross K / V) once, then a step
+    graph a token (only its own attention programs compiled again), the token's embedding row written by the host,
+    the argmax read back. Returns the ids (prompt included, the end token if reached)."""
+    from opentpu import resident as RS
+    from opentpu.whisper_graph import Decoder
+    cfg = runner.cfg
+    sd = {k: np.ascontiguousarray(v.detach().numpy(), np.float32) for k, v in m.state_dict().items()
+          if k.startswith("model.decoder.")}
+    gc = m.generation_config
+    sup, bsup = list(gc.suppress_tokens or []), list(gc.begin_suppress_tokens or [])
+    eos = gc.eos_token_id if isinstance(gc.eos_token_id, int) else gc.eos_token_id[0]
+    base = -(-e.g.top // 4096) * 4096
+    RS.Graph.qcache = {}
+    cache = {}
+
+    def words_of(g):
+        keys = [(id(k), repr(sorted(x.items(), key=lambda kv: kv[0]))) for _, k, x in g.ops]
+        todo = [i for i, k in enumerate(keys) if k not in cache]
+        if todo:
+            for i, w in zip(todo, RS.compile_words(cfg, [g.ops[i] for i in todo])):
+                cache[keys[i]] = w
+        return [cache[k] for k in keys]
+    t0 = time.time()
+    kw = dict(suppress=sup, begin_suppress=bsup, wsplit=a.wsplit)
+    dp = Decoder(cfg, sd, e.out, base, 0, mode="prep", **kw)
+    board.write(base, dp.image())
+    at = -(-(dp.g.top + (1 << 20)) // 4096) * 4096
+    st = RS.ChainPlan(board, None, at, words=words_of(dp.g)).run(board)
+    cyc = st["cycles"]
+    t1 = time.time()
+    emb = sd["model.decoder.embed_tokens.weight"]
+    ids, t = list(prompt), 0
+    while t < len(ids) and t < 448:
+        ds = Decoder(cfg, sd, e.out, base, t, first=(t == len(prompt) - 1), **kw)
+        board.write(ds.tok.addr, np.ascontiguousarray(emb[ids[t]], np.float32).view(np.uint8))
+        st = RS.ChainPlan(board, None, at, words=words_of(ds.g)).run(board)
+        cyc += st["cycles"]
+        if t >= len(prompt) - 1:
+            nxt = int(board.read(ds.am.addr, 8).view(np.float32)[1])
+            ids.append(nxt)
+            if nxt == eos or len(ids) - len(prompt) >= max_new:
+                break
+        t += 1
+    t2 = time.time()
+    khz = board.info().get("core_khz") or 133333
+    n = len(ids) - len(prompt)
+    print(f"TIMING decoder graphs: prep {t1 - t0:.1f} s; {t + 1} steps in {t2 - t1:.1f} s ({(t2 - t1) / max(t + 1, 1) * 1e3:.0f} ms a step), "
+          f"card busy {cyc / khz / 1e3:.1f} s; {n} tokens generated", flush=True)
+    V, d = emb.shape
+    cov.add("device", "decoder graphs (resident: cross K / V, self / cross attention, MLPs, logits, argmax)",
+            int((t + 1) * (dp.layers * (8 * d * d + 2 * d * 5120) + V * d)))
+    return ids
 
 
 def main(argv=None) -> int:
@@ -94,6 +150,9 @@ def main(argv=None) -> int:
     ap.add_argument("--language", default="en")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--wsplit", action="store_true", help="int8 hi + lo weight halves (about 16-bit weights)")
+    ap.add_argument("--graph-decoder", action="store_true",
+                    help="with --graph (board): the decoder as resident graphs too (opentpu/whisper_graph.Decoder: the "
+                         "cross K / V once, a step graph a token, the argmax on the device); not transformers' generate")
     ap.add_argument("--graph", action="store_true",
                     help="the encoder as one resident graph (opentpu/whisper_graph.py: one chained run), the decoder "
                          "through torchdev as before")
@@ -235,7 +294,13 @@ def main(argv=None) -> int:
         t_enc = time.time() - t0
         t0 = time.time()
         from transformers.modeling_outputs import BaseModelOutput
-        ids = m.generate(encoder_outputs=BaseModelOutput(last_hidden_state=enc), **gen)[0].tolist()   # (the device's encoder output, once)
+        if a.graph_decoder:
+            if board is None or not a.graph:
+                raise SystemExit("--graph-decoder: with --graph on the card")
+            nprompt = next(i for i, x in enumerate(ids_ref) if x < tok.convert_tokens_to_ids("<|endoftext|>"))
+            ids = decoder_graph(a, m, encoder_graph.last, runner, board, cov, ids_ref[:nprompt], a.new)
+        else:
+            ids = m.generate(encoder_outputs=BaseModelOutput(last_hidden_state=enc), **gen)[0].tolist()   # (the device's encoder output, once)
         t_gen = time.time() - t0
     # The 30 s window past the speech is padding whose encoder rows drift even between fp32 and bf16 on the host
     # (large-v3-turbo, a 4.7 s phrase: bf16 vs fp32 cos 0.968 over the window): the check is over the speech's rows
