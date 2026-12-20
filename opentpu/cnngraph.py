@@ -330,7 +330,7 @@ class Plan:
                                               "int8", D),
                              b=Tensor(Affine(op.p["b_at"]), (ov.C,), (1,)), y=y, H=ib.H, W=ib.W,
                              Cin=ib.C, Cout=ov.C, KH=K, KW=K, stride=s, pad=pad, act=op.p["act"],
-                             res=res,
+                             res=res, post=op.p.get("post", "none"),
                              wlo=(QTensor.weight(op.p["wl_at"], op.p["sl_at"], w2.shape[0],
                                                  w2.shape[1], "int8", D) if self.wsplit else None))
                 kern = C.conv2d
@@ -344,7 +344,7 @@ class Plan:
             elif op.kind == "pool":
                 K, pad = op.p["K"], op.p["pad"]
                 bound = dict(x=ib.rows(pad, (ib.W + 2 * pad) * ib.C), y=y, H=ib.H, W=ib.W, C=ib.C,
-                             K=K, stride=1, pad=pad)
+                             K=K, stride=op.p.get("stride", 1), pad=pad)
                 kern = C.maxpool2d
             elif op.kind == "up":
                 bound = dict(x=ib.rows(0, ib.W * ib.C), y=y, H=ib.H, W=ib.W, C=ib.C)
