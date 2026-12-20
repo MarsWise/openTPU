@@ -188,7 +188,11 @@ class Decoder:
             g.add(x, t1, y=x, name=f"s{i}.res3")
         g.layer_norm(x, *lnw["post"], eps, y=h, name="s.ln")
         lin(h, "head", logits, name="s.head")
-        g.add(logits, mk[1 if first else 0], y=logits, name="s.mask")     # (first: the first generated token's)
+        mkf = mk[1 if first else 0]                     # (first: the first generated token's mask)
+        for c0 in range(0, V, 16384):                   # (a [1, 51866] row three times is more than TMEM)
+            c1 = min(V, c0 + 16384)
+            g.op(f"s.mask.{c0}", RS.binary_k, a=logits.rows(0, 1, c0, c1), b=mkf.rows(0, 1, c0, c1),
+                 y=logits.rows(0, 1, c0, c1), op="add")
         self.am = g.argmax_rows(logits, name="s.argmax")
         prep = [op for op in g.ops if op[0].startswith("p") or (op[0].startswith("x") and ".kv" in op[0])]
         if mode == "prep":                  # (a short cross attention -- tests -- quantizes its keys in its query
