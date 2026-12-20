@@ -146,3 +146,38 @@ def test_psa_attention_block_on_isa(tmp_path):
     cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
     print("psa cos", cos, lo.placed)
     assert cos > 0.995, cos
+
+
+class C2f(nn.Module):
+    """YOLO's C2f / C3k2 pattern: cv1, split (y0, y1), m(y1), cat(y0, y1, m(y1)), cv2 -- cv1 then writes straight
+    into the concatenation's first channels (onnx_graph: no copies of y0 and y1)."""
+
+    def __init__(self, c=32):
+        super().__init__()
+        self.cv1 = nn.Sequential(nn.Conv2d(c, 2 * c, 1), nn.SiLU())
+        self.m = nn.Sequential(nn.Conv2d(c, c, 3, 1, 1), nn.SiLU())
+        self.cv2 = nn.Sequential(nn.Conv2d(3 * c, c, 1), nn.SiLU())
+
+    def forward(self, x):
+        y0, y1 = self.cv1(x).split((32, 32), 1)
+        return self.cv2(torch.cat((y0, y1, self.m(y1)), 1))
+
+
+def test_c2f_concat_without_copies_on_isa(tmp_path):
+    from opentpu import onnx_cnn as O, onnx_graph as OG
+    from opentpu.isasim import lean_config
+    torch.manual_seed(0)
+    p = tmp_path / "c2f.onnx"
+    torch.onnx.export(C2f().eval(), torch.randn(1, 32, 12, 12), str(p), opset_version=18,
+                      input_names=["x"], output_names=["y"], dynamo=False)
+    g = O.load(str(p))
+    cfg = lean_config(DRAM_BYTES=1 << 26)
+    lo = OG.build(g, cfg)
+    assert lo.placed.get("Concat: a producer written into its channels (no copy)") == 1, lo.placed
+    x = np.random.default_rng(4).standard_normal((1, 32, 12, 12)).astype(np.float32)
+    want = O.run(g, x)["y"]
+    img = lo.plan.image(lo.plan.size, cfg.D)
+    OG.put_input(lo, img, x)
+    got = OG.read_output(lo.plan, lo.plan.run_isa(cfg, img), lo.outputs["y"])
+    cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
+    assert cos > 0.999, cos

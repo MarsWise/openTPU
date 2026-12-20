@@ -313,8 +313,39 @@ def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
             if any((v.buf.H, v.buf.W) != (H, W) for v in vals):
                 raise NotImplementedError(f"Concat {n.name} of different sizes")
             cb = pl.buf(n.outputs[0], H, W, sum(v.C for v in vals))
+            # A run of inputs that are, in order, every channel of one buffer b written by one op and read
+            # otherwise only through channel views copied elsewhere (YOLO26's C3k2: cat(y0, y1, m(y1)) with
+            # y0 | y1 = cv1's output): b's producer writes straight into cb's channels and its views follow it
+            # (no copies of y0 and y1).
             c0 = 0
-            for p, v in zip(n.inputs, vals):
+            skip_in = set()
+            i0 = 0
+            while i0 < len(vals):
+                b = vals[i0].buf
+                j, cc = i0, 0
+                while j < len(vals) and vals[j].buf is b and vals[j].c0 == cc:
+                    cc += vals[j].C
+                    j += 1
+                prod = [op for op in pl.ops if op.out is not None and op.out.buf is b]
+                readers = [op for op in pl.ops if (op.inp is not None and op.inp.buf is b and op.kind != "copy")
+                           or (op.res is not None and op.res.buf is b and op.kind == "kernel")]
+                if j - i0 >= 2 and cc == b.C and len(prod) == 1 and prod[0].kind in ("conv", "dw") and \
+                        not readers and b is not cb and b not in pl.inputs.values() and \
+                        all(env.get(o) is None or env[o].buf is not b for o in outputs):
+                    off = sum(v.C for v in vals[:i0])
+                    moved = set()
+                    for v in list(env.values()) + [x for op in pl.ops for x in (op.inp, op.out, op.res)]:
+                        if isinstance(v, G.Val) and v.buf is b and id(v) not in moved:
+                            v.buf, v.c0 = cb, v.c0 + off
+                            moved.add(id(v))
+                    pl.bufs.remove(b)
+                    skip_in.update(range(i0, j))
+                    count("Concat: a producer written into its channels (no copy)")
+                i0 = max(j, i0 + 1)
+            for k_in, (p, v) in enumerate(zip(n.inputs, vals)):
+                if k_in in skip_in:
+                    c0 += v.C
+                    continue
                 op = producer.get(id(v))
                 if op is not None and one_use(p) and v.whole and v.buf is not cb and \
                         op.kind != "kernel":
