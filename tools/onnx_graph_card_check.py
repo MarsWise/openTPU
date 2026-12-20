@@ -43,11 +43,24 @@ def main() -> int:
     if a.chain:
         RS.ChainPlan(board, [(op.name, op.prog) for op in pl.ops], at).run(board)
     bad = 0
-    for i, op in enumerate(pl.ops):
+    if a.chain:                         # the final images compared, each output buffer once
+        for op in pl.ops:
+            ref = Machine(c, [op.prog], [ref]).run().slices[0].dram
+        seen = set()
+        for i, op in enumerate(pl.ops):
+            b = op.out.buf
+            if id(b) in seen:
+                continue
+            seen.add(id(b))
+            got = board.read(b.addr, b.nbytes)
+            n = int((got.view(np.uint32) != ref[b.addr:b.addr + b.nbytes].view(np.uint32)).sum())
+            if n:
+                bad += 1
+                print(f"buffer of op {i} {op.kind} {op.name}: {n} of {b.nbytes // 4} words differ from the ISA", flush=True)
+    for i, op in enumerate(pl.ops if not a.chain else ()):
         ref = Machine(c, [op.prog], [ref]).run().slices[0].dram
-        if not a.chain:
-            board.load(at, op.prog)
-            board.run(timeout=60.0)
+        board.load(at, op.prog)
+        board.run(timeout=60.0)
         b = op.out.buf
         got = board.read(b.addr, b.nbytes)
         want = ref[b.addr:b.addr + b.nbytes]
