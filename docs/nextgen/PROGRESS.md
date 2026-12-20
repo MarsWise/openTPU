@@ -17,6 +17,10 @@
   GQA attention, SwiGLU, readout). 4 questions in 10.6 s (was 34.2 s), ~1.6 s a question after the
   first, answers = fp32 (cos >= 0.9998), strict PASS. Graph.qcache (weights quantized once),
   board_entries' cache (wait entries across plans).
+- **Whisper decoder (PHYSICAL):** whisper_graph.Decoder: a prep graph once (cross K / V and their
+  quantized keys), a step graph a token (K / V cache in DRAM, suppressed tokens masked, argmax on the
+  device). 17 of 17 tokens = fp32, 336 ms a step (card 52 ms; the rest the step's own programs'
+  compile and wait entries), the whole transcription ~83 s (was ~187 s), strict PASS.
 - **Profile of YOLO26n's graph (370 ms before the concat change):** 1x1 convs 26 %, 3x3/2 convs
   22 %, copies 18 %, 3x3 convs 16 %, head + attention kernels 10 %, depthwise 7 %.
 
