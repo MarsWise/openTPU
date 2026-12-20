@@ -101,7 +101,7 @@ def reference(levels, size: float = 640.0, K: int = 300):
     return T[order, :C], T[order, C:C + 4]
 
 
-def extend(lo, g, K: int = 300, size: float | None = None):
+def extend(lo, g=None, K: int = 300, size: float | None = None):
     """Append the head to an onnx_graph lowering whose outputs are YOLO26's six head convolutions (box, cls per
     level, the export's order): decode per level, top-K, gather. lo.outputs gets "head" ([K, TC] rows) and loses
     the six convolutions. Call before layout (onnx_graph.build's extend)."""
