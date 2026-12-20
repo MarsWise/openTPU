@@ -1,5 +1,25 @@
 # Nextgen implementation progress
 
+## Resident graphs on the card: YOLO26n fully, Whisper encoder, d3-edge (2026-12-20, night)
+
+- **YOLO26n FPGA-NATIVE (PHYSICAL):** kernels/yolo26_head.py puts the end-to-end head on the device
+  (decode into a [8400, 96] table, top-300 by ARGMAX rounds, one LDX row gather); onnx_graph writes
+  C3k2's cv1 straight into its concatenation. 347 ms a frame (1.19 s per operator), card busy 96 %,
+  mAP50-95 0.5246 vs onnxruntime 0.5321, strict PASS. A first card run at mAP 0.29 was a lowering
+  bug (the PSA attention read a bordered buffer as dense rows; card == ISA bit for bit): fixed, the
+  test checks the attention output now.
+- **Whisper large-v3-turbo encoder (PHYSICAL):** opentpu/whisper_graph.py (conv stem, 32 layers,
+  int8 hi + lo weights: dense_k / Graph.linear / conv1d `wsplit`, one attention scratch for all
+  layers). Encoder 67.6 s (was 171.5 s): 31.6 s on the card at 99 % busy, 26 s build + compile and
+  10 s image write once a process; cos 0.9877 (was 0.9848), transcript = fp32, strict PASS.
+- **d3-edge (PHYSICAL):** opentpu/qwen35_graph.py, Qwen3.5's text layers (causal depthwise conv,
+  Gated DeltaNet recurrence in token chunks, gated norm, split q / gate, partial RoPE, bidirectional
+  GQA attention, SwiGLU, readout). 4 questions in 10.6 s (was 34.2 s), ~1.6 s a question after the
+  first, answers = fp32 (cos >= 0.9998), strict PASS. Graph.qcache (weights quantized once),
+  board_entries' cache (wait entries across plans).
+- **Profile of YOLO26n's graph (370 ms before the concat change):** 1x1 convs 26 %, 3x3/2 convs
+  22 %, copies 18 %, 3x3 convs 16 %, head + attention kernels 10 %, depthwise 7 %.
+
 ## Resident ONNX graphs (ResNet, YOLO26n); DDR keep-out 8 build; row 0 explained (2026-12-20)
 
 - **opentpu/onnx_graph.py (ISA SIMULATED):** an exported ONNX CNN lowered into cnngraph's
