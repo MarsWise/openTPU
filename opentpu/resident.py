@@ -551,7 +551,7 @@ def board_entries(board, words: list, progs: list, workers: int | None = None) -
     items = [(words[i], None, progs[i]) for i in first.values()]
     n = workers if workers is not None else min(os.cpu_count() or 1, 16)
     pool = None
-    if n > 1 and len(items) > 8:
+    if n > 1 and len(items) > 64:              # (forking a pool costs ~30 ms a worker: a few programs run here)
         import concurrent.futures as CF
         pool = CF.ProcessPoolExecutor(max_workers=n)
     try:
