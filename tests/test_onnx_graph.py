@@ -130,11 +130,19 @@ def test_psa_attention_block_on_isa(tmp_path):
     cfg = lean_config(DRAM_BYTES=1 << 26)
     lo = OG.build(g, cfg)
     assert "PSA attention (copies + MXU flash attention)" in lo.placed
+    attn = [n.outputs[0] for n in g.nodes if n.op == "Reshape" and n.name.endswith("Reshape_1")][0]
     x = np.random.default_rng(2).standard_normal((1, 256, 8, 8)).astype(np.float32)
-    want = O.run(g, x)["y"]
+    tr = {}
+    want = O.run(g, x, trace=tr)["y"]
     img = lo.plan.image(lo.plan.size, cfg.D)
     OG.put_input(lo, img, x)
-    got = OG.read_output(lo.plan, lo.plan.run_isa(cfg, img), lo.outputs["y"])
+    out = lo.plan.run_isa(cfg, img)
+    got = OG.read_output(lo.plan, out, lo.outputs["y"])
+    # the attention's own output (2026-12-20: a positional conv's border on v once shifted its rows;
+    # the block's output still came out at 0.9995 on random weights, the card's YOLO26n at 0.55)
+    a = np.transpose(lo.plan.read(out, lo.plan.env[attn]), (2, 0, 1))[None]
+    ca = float((a * tr[attn]).sum() / np.linalg.norm(a) / np.linalg.norm(tr[attn]))
+    assert ca > 0.999, ca
     cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
     print("psa cos", cos, lo.placed)
     assert cos > 0.995, cos

@@ -111,6 +111,9 @@ def _expand_attention(pl: G.Plan, cfg) -> None:
         p = op.p
         L, dh, dv = p["L"], p["dh"], p["dv"]
         ob, vb = op.out.buf, p["v"]
+        for b in [ob, vb] + [x for hk in p["heads"] for x in hk]:
+            if b.border or b.tail:              # the attention reads and writes [L, C] rows
+                raise AssertionError(f"{op.name}: buffer {b.name} has a border / tail")
         for h, (qb, kb) in enumerate(p["heads"]):
             rg = RS.Graph(cfg, base=p["kv"].addr)
             q = RS.DT(qb.addr, L, dh)
@@ -349,8 +352,9 @@ def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
             nh, cdim, dq, dk, dv, sc = (blk[k] for k in ("nh", "cdim", "dq", "dk", "dv", "scale"))
             H, W = x.buf.H, x.buf.W
             dh = max(dq, dv)
-            vb = pl.buf(f"{n.name}.v", H, W, nh * dv)
-            ob = pl.buf(f"{n.name}.o", H, W, nh * dv)
+            vb = pl.buf(f"{n.name}.v", H, W, nh * dv)      # v as [1, nh * dv, H, W] (its users:
+            vd = pl.buf(f"{n.name}.vd", H, W, nh * dv)     # the positional conv: a border);
+            ob = pl.buf(f"{n.name}.o", H, W, nh * dv)      # vd the attention's own, dense
             from .kernels.sdpa import kv_words
             kvb = pl.buf(f"{n.name}.kv", 1, 1, kv_words(1, H * W, dh, D) + 1024)
             heads = []
@@ -359,11 +363,12 @@ def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
                 qb = pl.buf(f"{n.name}.q{h}", H, W, dh)
                 kb = pl.buf(f"{n.name}.k{h}", H, W, dh)
                 for src, dst in (((b0, dq), G.Val(qb, 0, dq)), ((b0 + dq, dk), G.Val(kb, 0, dk)),
+                                 ((b0 + dq + dk, dv), G.Val(vd, h * dv, dv)),
                                  ((b0 + dq + dk, dv), G.Val(vb, h * dv, dv))):
                     add_op(G.Op("copy", f"{n.name}.h{h}.copy{src[0]}", G.Val(x.buf, *src), dst))
                 heads.append((qb, kb))
             op = G.Op("attn", n.name, None, G.Val(ob),
-                      dict(heads=heads, v=vb, kv=kvb, nh=nh, dh=dh, dv=dv, scale=sc, L=H * W))
+                      dict(heads=heads, v=vd, kv=kvb, nh=nh, dh=dh, dv=dv, scale=sc, L=H * W))
             add_op(op)
             env[blk["out"]] = op.out
             env[blk["v4"]] = G.Val(vb)
