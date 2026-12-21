@@ -642,6 +642,11 @@ class CardRunning(RuntimeError):
     """The card still runs a program another process started (Board.quiesce)."""
 
 
+class CardNotResponding(RuntimeError):
+    """Every register reads all ones: the endpoint does not decode its BAR (link down, or its memory
+    space disabled after a PCIe error recovery). Nothing read from it means anything."""
+
+
 class NoGather(RuntimeError):
     """A program with GATHER for a bitstream whose collective unit runs BAR alone (CAPS2 bit0 =
     0: a one-slice build without GATHER, docs/infra_hunt.md 5)."""
@@ -801,6 +806,10 @@ class Board:
         them); with map 4 the configuration registers ("cfg": regs.cfg; None before); with map 5
         CAPS2 ("caps2": regs.caps2, every capability present before)."""
         v, st, rm = self.t.reg_read_many([R.R_VERSION, R_STATUS, R.R_REGMAP])
+        if v == 0xFFFFFFFF and st == 0xFFFFFFFF and rm == 0xFFFFFFFF:
+            raise CardNotResponding("VERSION / STATUS / REGMAP read 0xFFFFFFFF: the card does not "
+                                    "answer on PCIe (check lspci -vv for Mem+, dmesg for AER; "
+                                    "r8_restore_pcie.cmd)")
         d = {"D": v >> 16, "MCOLS": (v >> 8) & 0xFF, "LANES": v & 0xFF, "status": st,
              "calib": [bool(st & ST_CALIB0), bool(st & ST_CALIB1)],
              "calibrated": bool(st & ST_CALIB0) and bool(st & ST_CALIB1),
