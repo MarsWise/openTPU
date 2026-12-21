@@ -6,13 +6,14 @@
 # phys_opt at the real constraints + re-entrant route, each pass kept only if better),
 # SUMMARY.txt, otpu.bit only if setup and hold pass and every net is routed, then the reports and
 # the sign-off checkpoint. About an hour. Nothing is loaded into the FPGA.
-#   vivado -mode batch -source tools/vivado/r8_signoff_resume.tcl -tclargs OUT_DIR [THREADS]
+#   vivado -mode batch -source tools/vivado/r8_signoff_resume.tcl -tclargs OUT_DIR [THREADS [DCP]]
 set out [file normalize [lindex $argv 0]]
 set threads [expr {[llength $argv] > 1 ? [lindex $argv 1] : 12}]
 set here [file normalize [file join [file dirname [info script]] .. .. boards ypcb-00338 vivado]]
 set_param general.maxThreads $threads
 puts "otpu_threads: general.maxThreads [get_param general.maxThreads]"
-set dcp ""
+# a third argument: the checkpoint to start from (e.g. signoff_cleanup.tcl's pre_signoff_stage2.dcp)
+set dcp [expr {[llength $argv] > 2 ? [file normalize [lindex $argv 2]] : ""}]
 foreach c [list $out/otpu.runs/impl_1/otpu_fpga_top_ld_postroute_physopt.dcp \
                 $out/otpu.runs/impl_1/otpu_fpga_top_ld_routed.dcp \
                 $out/reports/stages/postroute/design.dcp $out/reports/stages/routed/design.dcp] {

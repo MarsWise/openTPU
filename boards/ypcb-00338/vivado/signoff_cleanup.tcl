@@ -101,7 +101,10 @@ proc otpu_so_try {label body out} {
 set so2_fail [otpu_so_failing [expr {$so2_max + 1}]]
 if {$so2_on && [otpu_so_ws -setup] < 0 && [llength $so2_fail] > 0 && [llength $so2_fail] <= $so2_max} {
   puts "signoff_cleanup stage 2: [llength $so2_fail] failing endpoint(s)"
-  foreach so2_i {1 2} {
+  # OTPU_SIGNOFF_STAGE2_DELAY=0: skip the delay routes (Vivado 2024.2 crashed in route_design -nets -delay's
+  # "Phase 1 Build RT Design" on 9ed3fdf7-ddrk8, 2026-12-20: the process dies, no catch helps)
+  set so2_delay [expr {![info exists ::env(OTPU_SIGNOFF_STAGE2_DELAY)] || $::env(OTPU_SIGNOFF_STAGE2_DELAY) ne "0"}]
+  foreach so2_i [expr {$so2_delay ? {1 2} : {}}] {
     if {[otpu_so_ws -setup] >= 0} { break }
     otpu_so_try "delay route $so2_i" {
       set so2_nets [get_nets -quiet -of_objects [otpu_so_failing 20]]
