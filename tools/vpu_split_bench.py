@@ -173,7 +173,7 @@ def main() -> int:
     def emit(point, cycles, elems, bytes_ddr=None, **extra):
         r = {"point": point, "cycles": cycles, "elements": elems,
              "cycles_per_element": cycles / elems if elems else None,
-             "elements_per_cycle": elems / cycles if cycles else None}
+             "elements_per_cycle": elems / cycles if (cycles and elems) else None}
         if bytes_ddr is not None and cycles:
             r["ddr_B_per_cycle"] = bytes_ddr / cycles
             r["ddr_eff"] = bytes_ddr / cycles / DDR_PEAK_B_PER_CYCLE
