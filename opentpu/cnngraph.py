@@ -361,6 +361,9 @@ class Plan:
                 # IMEM where ACT_BLOCKS lets a wide layer roll (YOLOX's stem on the card: 4765 of
                 # 4096 with wsplit): the plain row loop instead
                 op.prog = kern.trace(cfg, 0, {**bound, "roll": False}).finish()
+            if len(op.prog) > cfg.IMEM_WORDS // 8 and kern is C.conv2d:
+                # the row loop with the next row's prefetch unrolls two rows: one row a loop iteration instead
+                op.prog = kern.trace(cfg, 0, {**bound, "roll": False, "prefetch": False}).finish()
             if len(op.prog) > cfg.IMEM_WORDS // 8:
                 raise CompileError(f"{op.kind} {op.name}: a program of {len(op.prog)} "
                                    f"instructions, IMEM holds {cfg.IMEM_WORDS // 8}")

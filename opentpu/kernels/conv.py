@@ -90,10 +90,14 @@ def pack_conv_weight(w: np.ndarray, D: int) -> np.ndarray:
     return out.reshape(Cout, KH * Kp)
 
 
+# conv2d's prefetch of the next output row's input rows (False: the row loop as before)
+PREFETCH = True
+
+
 @ol.jit
 def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, stride: int,
            pad: int, act: str = "silu", res=None, wlo=None, roll: bool = True,
-           post: str = "none"):
+           post: str = "none", prefetch: bool = True):
     """y [OH*OW, Cout] (or a [OH, OW, Cout] view) = post(act(conv2d(x, w) + b) (+ res)): res a
     view like y, a residual added after the activation (YOLOX's Bottleneck); post an activation
     after it (TAESD's block: relu(conv(x) + x)). x: pad_input rows
@@ -127,9 +131,15 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
     nbuf = 2 if 2 * Rt * Cout + (2 * rw if roll else span if one else KH * rw) + 3 * Cout + 4096 \
         <= ol.tmem_words() else 1
     outs = [ol.empty([Rt, Cout]) for _ in range(nbuf)]
+    # a second input-row buffer (prefetch of the next output row's input) when TMEM has room
+    per_row = len(groups) * (KH * (2 + (wlo is not None)) + 6) + 2   # instructions a row (estimate)
+    pre = (PREFETCH and prefetch and not roll and not one and OH > 2 and
+           2 * per_row + 96 <= cfg.IMEM_WORDS // 8 and
+           nbuf * Rt * Cout + 2 * KH * rw + 3 * Cout + 4096 <= ol.tmem_words())
+    rbufs = [rows, ol.empty([KH, rw])] if pre else None
 
-    def row(oh, par=0):
-        if not one:
+    def row(oh, par=0, rows=rows, load=True):
+        if not one and load:
             ol.load(x[oh * stride:oh * stride + KH, :], out=rows)
         for gi, (ow0, n) in enumerate(groups):
             yt = outs[(par + gi) % nbuf][0:n, :]
@@ -208,6 +218,25 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
             rrow(oh, oh % P, (oh * len(groups)) % nbuf)
     elif OH == 1:
         row(0)
+    elif pre:
+        # two input-row buffers, the next output row's input loaded at the start of this row's
+        # tiles: the DMA starts LD / ST in program order, so a load placed after this row's
+        # stores would wait for its VPU work (kernels/eltwise.stream_rows, measured on the card)
+        ng = len(groups)
+
+        def prow(oh, b, par, nxt):
+            if nxt:
+                ol.load(x[(oh + 1) * stride:(oh + 1) * stride + KH, :], out=rbufs[1 - b])
+            row(oh, par, rbufs[b], load=False)
+
+        ol.load(x[0:KH, :], out=rbufs[0])
+        P2 = (OH - 1) // 2                     # row pairs whose rows all have a next row
+        if P2 >= 1:
+            for j in ol.range(P2):
+                prow(2 * j, 0, 0, True)
+                prow(2 * j + 1, 1, ng % nbuf, True)
+        for oh in range(2 * P2, OH):
+            prow(oh, oh % 2, (oh * ng) % nbuf, oh + 1 < OH)
     elif nbuf == 2 and len(groups) % 2 == 1:
         # an odd number of tiles a row: two rows an iteration, so the tiles still alternate
         for oh2 in ol.range(OH // 2):
