@@ -60,6 +60,28 @@ def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
     return R
 
 
+def stream_rows(x, M: int, N: int, tiles: int, body, reserve_vectors: int = 4, row0: int = 0):
+    """Rows row0 .. row0 + M - 1 of x [*, N] through TMEM a block at a time, software-pipelined:
+    block i+1's load is issued before body(v, m0, n) computes and stores block i (the DMA starts
+    LD / ST in program order, so a load placed after a store waits for the VPU work the store
+    waits for). Blocks alternate between PING dense tile sets when they fit TMEM. `tiles`: the
+    [R, N] tiles a block needs live (rows_a_tile's count); body stores its own result."""
+    R, ping = rows_ping(N, tiles, M, reserve_vectors)
+    ts = [ol.empty([R, N], dense=True) for _ in range(ping)]
+    blocks = [(m0, min(R, M - m0)) for m0 in range(0, M, R)]
+
+    def view(i):
+        return ts[i % ping][0:blocks[i][1], :]
+
+    ol.load(x[row0:row0 + blocks[0][1], :], out=view(0))
+    for i, (m0, n) in enumerate(blocks):
+        v = view(i)
+        if i + 1 < len(blocks):
+            m1, n1 = blocks[i + 1]
+            ol.load(x[row0 + m1:row0 + m1 + n1, :], out=view(i + 1))
+        body(v, m0, n)
+
+
 @ol.jit
 def unary(x, y, M: int, N: int, fn: str):
     """y [M, N] = fn(x)."""
@@ -136,35 +158,29 @@ def binary(a, b, y, M: int, N: int, op: str, brow: bool = False, bcol: bool = Fa
 def layer_norm(x, w, b, y, M: int, N: int, eps: float):
     """y [M, N] = LayerNorm over N with gain w and bias b ([N]): torch's two passes (the mean,
     then the centered variance)."""
-    R = rows_a_tile(N, 2)
     wv, bv = ol.load(w), ol.load(b)
     if ol.has_aff() and M > 1:             # G and H laid out for VOP AFF once (one row:
         wv, bv = ol.aff_params(wv, bv), None   # MUL + MAC is as fast as the layout's copies)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+
+    def body(v, m0, n):
         layernorm_(v, wv, bv, eps)
         ol.store(y[m0:m0 + n, :], v)
+    stream_rows(x, M, N, 2, body)
 
 
 @ol.jit
 def rms_norm(x, w, y, M: int, N: int, eps: float):
     """y [M, N] = x / sqrt(mean(x^2) + eps) * w ([N])."""
-    R = rows_a_tile(N, 2)
     wv = ol.load(w)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+
+    def body(v, m0, n):
         if ol.has_aff():                   # in place: x r w in one pass (VOP AFF)
             r = ol.rsqrt(ol.sum(v * v, axis=1) * (1.0 / N) + eps)
             ol.aff(v, r, wv, out=v)
         else:
             v.set(lib.rmsnorm(v, wv, eps))
         ol.store(y[m0:m0 + n, :], v)
+    stream_rows(x, M, N, 2, body)
 
 
 @ol.jit
@@ -175,16 +191,13 @@ def group_norm(x, w, b, y, M: int, N: int, G: int, eps: float):
     repeated over its spatial positions). Mean, then the centered variance (torch's), as
     LayerNorm over each row."""
     B = M // G
-    R = rows_a_tile(N, 2, reserve_vectors=2)
-    t = ol.empty([R, N], dense=True)
     for g in range(G):
         wv, bv = ol.load(w[g:g + 1, :]), ol.load(b[g:g + 1, :])
-        for m0 in range(0, B, R):
-            n = min(R, B - m0)
-            v = t[0:n, :]
-            ol.load(x[g * B + m0:g * B + m0 + n, :], out=v)
+
+        def body(v, m0, n, g=g, wv=wv, bv=bv):
             layernorm_(v, wv[0, :], bv[0, :], eps)
             ol.store(y[g * B + m0:g * B + m0 + n, :], v)
+        stream_rows(x, B, N, 2, body, reserve_vectors=2, row0=g * B)
 
 
 @ol.jit
@@ -235,31 +248,17 @@ def softmax(x, y, M: int, N: int):
 @ol.jit
 def row_mean(x, y, M: int, N: int):
     """y [M, 1] = the mean of each row of x [M, N] (a global average pool's channels)."""
-    R = rows_a_tile(N + 1, 2)
-    t = ol.empty([R, N], dense=True)
-    o = ol.empty([R, 1])
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
-        ov = o[0:n, :]
-        ov.set((ol.sum(v, axis=1) * (1.0 / N))[:, None])
-        ol.store(y[m0:m0 + n, :], ov)
+    def body(v, m0, n):
+        ol.store(y[m0:m0 + n, :], (ol.sum(v, axis=1) * (1.0 / N))[:, None])
+    stream_rows(x, M, N, 2, body, reserve_vectors=5)
 
 
 @ol.jit
 def row_max(x, y, M: int, N: int):
     """y [M, 1] = the maximum of each row of x [M, N] (a max-pool's windows)."""
-    R = rows_a_tile(N + 1, 2)
-    t = ol.empty([R, N], dense=True)
-    o = ol.empty([R, 1])
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
-        ov = o[0:n, :]
-        ov.set(ol.max(v, axis=1)[:, None])
-        ol.store(y[m0:m0 + n, :], ov)
+    def body(v, m0, n):
+        ol.store(y[m0:m0 + n, :], ol.max(v, axis=1)[:, None])
+    stream_rows(x, M, N, 2, body, reserve_vectors=5)
 
 
 @ol.jit
@@ -289,12 +288,7 @@ def sincos_embed(x, f, y, M: int, N: int):
 @ol.jit
 def affine(x, y, M: int, N: int, a: float, b: float):
     """y [M, N] = x * a + b (a tensor's product, sum or difference with a number)."""
-    R = rows_a_tile(N, 2)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+    def body(v, m0, n):
         if a == 1.0:
             v.set(v + b)
         elif b == 0.0:
@@ -302,6 +296,7 @@ def affine(x, y, M: int, N: int, a: float, b: float):
         else:
             v.set(v * a + b)
         ol.store(y[m0:m0 + n, :], v)
+    stream_rows(x, M, N, 2, body)
 
 
 @ol.jit
@@ -309,12 +304,8 @@ def scalar_fn(x, y, M: int, N: int, fn: str, c: float):
     """y [M, N] = a function of x and the number c: rdiv c / x, rpow c ** x (c > 0, as
     2^(x log2 c)), sq x^2, sqrt, rsqrt, recip."""
     import math
-    R = rows_a_tile(N, 2)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+
+    def body(v, m0, n):
         if fn == "rdiv":
             v.set(ol.recip(v) * c)
         elif fn == "rpow":
@@ -328,6 +319,7 @@ def scalar_fn(x, y, M: int, N: int, fn: str, c: float):
         else:
             v.set(ol.recip(v))
         ol.store(y[m0:m0 + n, :], v)
+    stream_rows(x, M, N, 2, body)
 
 
 @ol.jit
@@ -350,12 +342,7 @@ def topk_rows(x, io, y, M: int, N: int, K: int):
 @ol.jit
 def reduce_rows(x, y, M: int, N: int, op: str):
     """y [M, 1] = a reduction of each row of x [M, N]: "sum", "mean", "max" or "lse" (log-sum-exp, max-shifted)."""
-    R = rows_a_tile(N, 2)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+    def body(v, m0, n):
         if op == "max":
             r = ol.max(v, axis=1)
         elif op == "lse":
@@ -367,31 +354,24 @@ def reduce_rows(x, y, M: int, N: int, op: str):
             if op == "mean":
                 r = r * (1.0 / N)
         ol.store(y[m0:m0 + n, :], r[:, None])
+    stream_rows(x, M, N, 2, body)
 
 
 @ol.jit
 def softmax_rows(x, y, M: int, N: int):
     """y = softmax(x) over each row of x [M, N] (max-shifted)."""
-    R = rows_a_tile(N, 2)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+    def body(v, m0, n):
         mx = ol.max(v, axis=1)
         v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
         v.set(v * ol.recip(ol.sum(v, axis=1))[:, None])
         ol.store(y[m0:m0 + n, :], v)
+    stream_rows(x, M, N, 2, body)
 
 
 @ol.jit
 def clamp(x, y, M: int, N: int, lo: float, hi: float):
     """y = min(max(x, lo), hi) row by row."""
-    R = rows_a_tile(N, 2)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
-        n = min(R, M - m0)
-        v = t[0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+    def body(v, m0, n):
         v.set(ol.minimum(ol.maximum(v, lo), hi))
         ol.store(y[m0:m0 + n, :], v)
+    stream_rows(x, M, N, 2, body)
