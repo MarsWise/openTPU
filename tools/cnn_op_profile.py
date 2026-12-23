@@ -59,7 +59,9 @@ def main() -> int:
     cfg = device_config(info)
     ecc0 = memcal.ecc(board.t)
     print(f"card: build {info.get('build_id') or 0:08x}, ECC {ecc0}", flush=True)
-    lo = OG.build(g, cfg)
+    # YOLO26 / YOLOv8-style detect heads: the graph up to the head convolutions (as yolo26_card --graph)
+    heads = [n.inputs[0] for n in g.nodes if n.op == "Reshape" and n.inputs[0].endswith("Conv_output_0")]
+    lo = OG.build(g, cfg, outputs=heads or None)
     pl = lo.plan
     x = np.random.default_rng(3).standard_normal(g.shapes[g.inputs[0]]).astype(np.float32)
     img = pl.image(pl.size, cfg.D)
