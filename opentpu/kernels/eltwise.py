@@ -29,7 +29,7 @@ BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a,
 
 # Tiles a loop alternates between: the next tile's load (DMA) can run while this one is computed
 # (VPU) and stored -- with one tile the load waits for the store (write after read).
-PING = 2
+PING = int(__import__("os").environ.get("OTPU_ELT_PING", "2"))
 
 
 def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
