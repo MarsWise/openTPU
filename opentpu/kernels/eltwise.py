@@ -48,7 +48,7 @@ def unary(x, y, M: int, N: int, fn: str):
     """y [M, N] = fn(x)."""
     f = UNARY[fn]
     R = rows_a_tile(N, 3 if fn in ("elu",) else 1)     # (ELU's max / exp2 / min live together)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -68,13 +68,13 @@ def binary(a, b, y, M: int, N: int, op: str, brow: bool = False, bcol: bool = Fa
     # Both inputs and the result of f(va, vb) are live before va.set copies it.
     # Reserving only two tiles exhausts TMEM for wide rows, e.g. SmolVLA base.
     R = rows_a_tile(N, 3, reserve_vectors=1 if brow else 0)
-    ta = ol.empty([R, N])
+    ta = ol.empty([R, N], dense=True)
     if brow:
         bv = ol.load(b)
         if inv:
             bv = ol.recip(bv)
     else:
-        tb = ol.empty([R, N])
+        tb = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         va = ta[0:n, :]
@@ -101,7 +101,7 @@ def layer_norm(x, w, b, y, M: int, N: int, eps: float):
     wv, bv = ol.load(w), ol.load(b)
     if ol.has_aff() and M > 1:             # G and H laid out for VOP AFF once (one row:
         wv, bv = ol.aff_params(wv, bv), None   # MUL + MAC is as fast as the layout's copies)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -115,7 +115,7 @@ def rms_norm(x, w, y, M: int, N: int, eps: float):
     """y [M, N] = x / sqrt(mean(x^2) + eps) * w ([N])."""
     R = rows_a_tile(N, 2)
     wv = ol.load(w)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -137,7 +137,7 @@ def group_norm(x, w, b, y, M: int, N: int, G: int, eps: float):
     LayerNorm over each row."""
     B = M // G
     R = rows_a_tile(N, 2, reserve_vectors=2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for g in range(G):
         wv, bv = ol.load(w[g:g + 1, :]), ol.load(b[g:g + 1, :])
         for m0 in range(0, B, R):
@@ -154,7 +154,7 @@ def softmax_xy(x, px, py, y, M: int, N: int):
     then the expected coordinates y [M, 2] = (sum p * px, sum p * py) with px, py [N]."""
     R = rows_a_tile(N, 3, reserve_vectors=2)
     xv, yv = ol.load(px), ol.load(py)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     o = ol.empty([R, 2])
     for m0 in range(0, M, R):
         n = min(R, M - m0)
@@ -174,7 +174,7 @@ def softmax(x, y, M: int, N: int):
     """y [M, N] = softmax over each row of x (an attention's scores, a classifier's logits): the
     row maximum subtracted, exp2 on the VPU, the sum's reciprocal."""
     R = rows_a_tile(N, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -190,7 +190,7 @@ def softmax(x, y, M: int, N: int):
 def row_mean(x, y, M: int, N: int):
     """y [M, 1] = the mean of each row of x [M, N] (a global average pool's channels)."""
     R = rows_a_tile(N + 1, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     o = ol.empty([R, 1])
     for m0 in range(0, M, R):
         n = min(R, M - m0)
@@ -205,7 +205,7 @@ def row_mean(x, y, M: int, N: int):
 def row_max(x, y, M: int, N: int):
     """y [M, 1] = the maximum of each row of x [M, N] (a max-pool's windows)."""
     R = rows_a_tile(N + 1, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     o = ol.empty([R, 1])
     for m0 in range(0, M, R):
         n = min(R, M - m0)
@@ -227,7 +227,7 @@ def sincos_embed(x, f, y, M: int, N: int):
     ff = ol.zeros([R, H])
     ff.set(ff + fv[None, :])                 # the frequencies in every row
     t = ol.empty([R, H])
-    o = ol.empty([R, N])
+    o = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         xv = tx[0:n, :]
@@ -244,7 +244,7 @@ def sincos_embed(x, f, y, M: int, N: int):
 def affine(x, y, M: int, N: int, a: float, b: float):
     """y [M, N] = x * a + b (a tensor's product, sum or difference with a number)."""
     R = rows_a_tile(N, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -264,7 +264,7 @@ def scalar_fn(x, y, M: int, N: int, fn: str, c: float):
     2^(x log2 c)), sq x^2, sqrt, rsqrt, recip."""
     import math
     R = rows_a_tile(N, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -305,7 +305,7 @@ def topk_rows(x, io, y, M: int, N: int, K: int):
 def reduce_rows(x, y, M: int, N: int, op: str):
     """y [M, 1] = a reduction of each row of x [M, N]: "sum", "mean", "max" or "lse" (log-sum-exp, max-shifted)."""
     R = rows_a_tile(N, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -327,7 +327,7 @@ def reduce_rows(x, y, M: int, N: int, op: str):
 def softmax_rows(x, y, M: int, N: int):
     """y = softmax(x) over each row of x [M, N] (max-shifted)."""
     R = rows_a_tile(N, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
@@ -342,7 +342,7 @@ def softmax_rows(x, y, M: int, N: int):
 def clamp(x, y, M: int, N: int, lo: float, hi: float):
     """y = min(max(x, lo), hi) row by row."""
     R = rows_a_tile(N, 2)
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=True)
     for m0 in range(0, M, R):
         n = min(R, M - m0)
         v = t[0:n, :]
