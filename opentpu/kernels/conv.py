@@ -90,6 +90,8 @@ def pack_conv_weight(w: np.ndarray, D: int) -> np.ndarray:
     return out.reshape(Cout, KH * Kp)
 
 
+# conv2d's rolling path: a kernel row's MMs of every tile together (MMs into different tiles back to back)
+INTERLEAVE = True
 # conv2d's prefetch of the next output row's input rows (False: the row loop as before)
 PREFETCH = True
 
@@ -172,6 +174,9 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
     # MMs read their kernel rows' slots: a QACT (and an input row's LD) per output row instead
     # of KH. The patches and their scales are the per-kernel-row QACTs' above bit for bit.
     P = KH // math.gcd(stride, KH)             # rows an unrolled iteration: slots repeat
+    ilv = (INTERLEAVE and roll and len(groups) > 1 and
+           2 * len(groups) * Rt * Cout + 2 * rw + 3 * Cout + 4096 <= ol.tmem_words())
+    isets = [[ol.empty([Rt, Cout]) for _ in groups] for _ in range(2)] if ilv else None
     if roll:
         sts = [ol.stationary(n, KH * Kp) for _, n in groups]
         xr = ol.empty([2, rw])                 # the newest input row (two: LD beside QACT)
@@ -191,6 +196,27 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
             for t in range(stride):
                 k = KH - stride + t
                 quant(oh * stride + k, (u * stride + k) % KH)
+            if ilv:
+                # every tile's MMs of a kernel row before the next kernel row's: consecutive MMs
+                # accumulate into different tiles (no MM waits on the one before it)
+                ys = [isets[u % 2][gi][0:n, :] for gi, (_, n) in enumerate(groups)]
+                for yt in ys:
+                    yt.set(bias[None, :])
+                for kh in range(KH):
+                    for gi, yt in enumerate(ys):
+                        q = sts[gi].blocks(((u * stride + kh) % KH) * (Kp // D), Kp // D)
+                        ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
+                        if wlo is not None:
+                            ol.dot(q, wlo[:, kh * Kp:(kh + 1) * Kp], acc=yt)
+                for (ow0, n), yt in zip(groups, ys):
+                    if f is not None:
+                        yt.set(f(yt))
+                    if res is not None:
+                        yt.set(yt + ol.load(_out(res, oh, ow0, n, OW), out=rbuf[0:n, :]))
+                    if fp is not None:
+                        yt.set(fp(yt))
+                    ol.store(_out(y, oh, ow0, n, OW), yt)
+                return
             for gi, (ow0, n) in enumerate(groups):
                 yt = outs[(par + gi) % nbuf][0:n, :]
                 yt.set(bias[None, :])
