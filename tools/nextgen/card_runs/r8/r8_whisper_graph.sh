@@ -10,7 +10,10 @@ R=$HOME/openTPU_BitNET; P=$HOME/claude_venv/bin/python; M=$HOME/models/whisper-l
 cd "$R" || exit 1
 echo "== $(date +%T) $(git log --oneline -1 | cut -c1-90); Whisper encoder graph"
 export PYTHONPATH=$R
-timeout 7200 "$P" tools/whisper_card.py "$M" --audio "$M/speech.wav" --new 64 --wsplit --graph --strict-fpga "$@" 2>&1 \
+# 2026-12-24: one int8 pass (no --wsplit hi + lo): encoder 31.5 -> 23.4 s, image 1339 -> 727 MiB; on 4 clips (speech.wav +
+# 3 Kokoro clips made on the card) every transcript equals fp32 with and without wsplit, the encoder cosines 0.976-0.988 both
+# ways (wsplit not better on 2 of 4). --wsplit as an extra argument restores it.
+timeout 7200 "$P" tools/whisper_card.py "$M" --audio "$M/speech.wav" --new 64 --graph --strict-fpga "$@" 2>&1 \
   | grep -v -E "^\[transformers\]|Loading weights|encoder layer|^  (device|host) " | tail -60
 rc=${PIPESTATUS[0]}
 echo "== $(date +%T) DONE rc $rc"
