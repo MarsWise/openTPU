@@ -29,7 +29,19 @@ BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a,
 
 # Tiles a loop alternates between: the next tile's load (DMA) can run while this one is computed
 # (VPU) and stored -- with one tile the load waits for the store (write after read).
-PING = 3
+PING = 2
+
+
+def rows_ping(N: int, tiles: int, M: int, reserve_vectors: int = 4) -> tuple[int, int]:
+    """(rows a tile, tiles to alternate): PING sets of `tiles` when they fit TMEM and the loop has
+    more than one block, else one set (rows_a_tile's)."""
+    R1 = rows_a_tile(N, tiles, reserve_vectors)
+    if M <= R1 or PING == 1:
+        return R1, 1
+    try:
+        return rows_a_tile(N, tiles * PING, reserve_vectors), PING
+    except ol.CompileError:
+        return R1, 1
 
 
 def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
@@ -53,8 +65,8 @@ def unary(x, y, M: int, N: int, fn: str):
     """y [M, N] = fn(x)."""
     f = UNARY[fn]
     k = 3 if fn in ("elu",) else 1                     # (ELU's max / exp2 / min live together)
-    R = rows_a_tile(N, k * PING)
-    ts = [ol.empty([R, N], dense=True) for _ in range(PING if M > R else 1)]
+    R, ping = rows_ping(N, k, M)
+    ts = [ol.empty([R, N], dense=True) for _ in range(ping)]
     blocks = [(m0, min(R, M - m0)) for m0 in range(0, M, R)]
 
     def view(i):
@@ -81,8 +93,7 @@ def binary(a, b, y, M: int, N: int, op: str, brow: bool = False, bcol: bool = Fa
         f = BINARY["mul"]
     # Both inputs and the result of f(va, vb) are live before va.set copies it.
     # Reserving only two tiles exhausts TMEM for wide rows, e.g. SmolVLA base.
-    R = rows_a_tile(N, 3 * PING, reserve_vectors=1 if brow else 0)
-    ping = PING if M > R else 1
+    R, ping = rows_ping(N, 3, M, reserve_vectors=1 if brow else 0)
     tas = [ol.empty([R, N], dense=True) for _ in range(ping)]
     if brow:
         bv = ol.load(b)
@@ -90,22 +101,33 @@ def binary(a, b, y, M: int, N: int, op: str, brow: bool = False, bcol: bool = Fa
             bv = ol.recip(bv)
     else:
         tbs = [ol.empty([R, N], dense=True) for _ in range(ping)]
-    for i, m0 in enumerate(range(0, M, R)):
-        n = min(R, M - m0)
+    blocks = [(m0, min(R, M - m0)) for m0 in range(0, M, R)]
+
+    def fetch(i):
+        """Block i's loads; its views."""
+        m0, n = blocks[i]
         va = tas[i % ping][0:n, :]
-        if not brow:
-            tb = tbs[i % ping]
         ol.load(a[m0:m0 + n, :], out=va)
+        vb = None
+        if bcol:
+            vb = tbs[i % ping][0:n, 0:1]
+            ol.load(b[m0:m0 + n, :], out=vb)
+        elif not brow:
+            vb = tbs[i % ping][0:n, :]
+            ol.load(b[m0:m0 + n, :], out=vb)
+        return va, vb
+
+    nxt = fetch(0)
+    for i, (m0, n) in enumerate(blocks):
+        va, vb = nxt
+        if i + 1 < len(blocks):          # the next block's loads before this one's store (the DMA runs in order)
+            nxt = fetch(i + 1)
         if brow:
             va.set(f(va, bv[None, :]))
         elif bcol:
-            vb = tb[0:n, 0:1]
-            ol.load(b[m0:m0 + n, :], out=vb)
             col = ol.sum(vb, axis=1)
             va.set(f(va, (ol.recip(col) if inv else col)[:, None]))
         else:
-            vb = tb[0:n, :]
-            ol.load(b[m0:m0 + n, :], out=vb)
             va.set(f(va, ol.recip(vb) if inv else vb))
         ol.store(y[m0:m0 + n, :], va)
 
@@ -190,12 +212,19 @@ def softmax_xy(x, px, py, y, M: int, N: int):
 def softmax(x, y, M: int, N: int):
     """y [M, N] = softmax over each row of x (an attention's scores, a classifier's logits): the
     row maximum subtracted, exp2 on the VPU, the sum's reciprocal."""
-    R = rows_a_tile(N, 2 * PING)
-    ts = [ol.empty([R, N], dense=True) for _ in range(PING if M > R else 1)]
-    for i, m0 in enumerate(range(0, M, R)):
-        n = min(R, M - m0)
-        v = ts[i % len(ts)][0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+    R, ping = rows_ping(N, 2, M)
+    ts = [ol.empty([R, N], dense=True) for _ in range(ping)]
+    blocks = [(m0, min(R, M - m0)) for m0 in range(0, M, R)]
+
+    def view(i):
+        return ts[i % ping][0:blocks[i][1], :]
+
+    ol.load(x[0:blocks[0][1], :], out=view(0))
+    for i, (m0, n) in enumerate(blocks):
+        v = view(i)
+        if i + 1 < len(blocks):          # the next block's load before this one's store
+            m1, n1 = blocks[i + 1]
+            ol.load(x[m1:m1 + n1, :], out=view(i + 1))
         mx = ol.max(v, axis=1)
         v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
         r = ol.recip(ol.sum(v, axis=1))
