@@ -55,10 +55,18 @@ def unary(x, y, M: int, N: int, fn: str):
     k = 3 if fn in ("elu",) else 1                     # (ELU's max / exp2 / min live together)
     R = rows_a_tile(N, k * PING)
     ts = [ol.empty([R, N], dense=True) for _ in range(PING if M > R else 1)]
-    for i, m0 in enumerate(range(0, M, R)):
-        n = min(R, M - m0)
-        v = ts[i % len(ts)][0:n, :]
-        ol.load(x[m0:m0 + n, :], out=v)
+    blocks = [(m0, min(R, M - m0)) for m0 in range(0, M, R)]
+
+    def view(i):
+        m0, n = blocks[i]
+        return ts[i % len(ts)][0:n, :]
+
+    ol.load(x[0:blocks[0][1], :], out=view(0))
+    for i, (m0, n) in enumerate(blocks):
+        v = view(i)
+        if i + 1 < len(blocks):          # the next block's load before this one's store (the DMA runs in order)
+            m1, n1 = blocks[i + 1]
+            ol.load(x[m1:m1 + n1, :], out=view(i + 1))
         v.set(f(v))
         ol.store(y[m0:m0 + n, :], v)
 
