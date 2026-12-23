@@ -145,6 +145,7 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
             ol.load(x[oh * stride:oh * stride + KH, :], out=rows)
         for gi, (ow0, n) in enumerate(groups):
             yt = outs[(par + gi) % nbuf][0:n, :]
+            yt.set(bias[None, :])
             for kh in range(KH):
                 if one:
                     c0 = ow0 * stride * Cin
@@ -155,14 +156,12 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
                            rows.windows(kh, ow0 * stride * Cin, n, stride * Cin, Kp))
                 q = None                       # the last kernel row's operand freed before the
                 q = ol.quantize(patches)       # next is allocated (ACT RAM holds one, not two)
-                if kh == 0:                    # the first MM overwrites; the bias joins the activation
-                    ol.dot(q, w[:, 0:Kp], out=yt)
-                else:
-                    ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
+                ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
                 if wlo is not None:
                     ol.dot(q, wlo[:, kh * Kp:(kh + 1) * Kp], acc=yt)
             q = None
-            yt.set(f(yt + bias[None, :]) if f is not None else yt + bias[None, :])
+            if f is not None:
+                yt.set(f(yt))
             if res is not None:
                 yt.set(yt + ol.load(_out(res, oh, ow0, n, OW), out=rbuf[0:n, :]))
             if fp is not None:
@@ -201,17 +200,17 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
                 # every tile's MMs of a kernel row before the next kernel row's: consecutive MMs
                 # accumulate into different tiles (no MM waits on the one before it)
                 ys = [isets[u % 2][gi][0:n, :] for gi, (_, n) in enumerate(groups)]
+                for yt in ys:
+                    yt.set(bias[None, :])
                 for kh in range(KH):
                     for gi, yt in enumerate(ys):
                         q = sts[gi].blocks(((u * stride + kh) % KH) * (Kp // D), Kp // D)
-                        if kh == 0:            # the first MM overwrites (no bias fill for the MXU to wait on)
-                            ol.dot(q, w[:, 0:Kp], out=yt)
-                        else:
-                            ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
+                        ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
                         if wlo is not None:
                             ol.dot(q, wlo[:, kh * Kp:(kh + 1) * Kp], acc=yt)
                 for (ow0, n), yt in zip(groups, ys):
-                    yt.set(f(yt + bias[None, :]) if f is not None else yt + bias[None, :])
+                    if f is not None:
+                        yt.set(f(yt))
                     if res is not None:
                         yt.set(yt + ol.load(_out(res, oh, ow0, n, OW), out=rbuf[0:n, :]))
                     if fp is not None:
@@ -220,15 +219,14 @@ def conv2d(x, w, b, y, H: int, W: int, Cin: int, Cout: int, KH: int, KW: int, st
                 return
             for gi, (ow0, n) in enumerate(groups):
                 yt = outs[(par + gi) % nbuf][0:n, :]
+                yt.set(bias[None, :])
                 for kh in range(KH):
                     q = sts[gi].blocks(((u * stride + kh) % KH) * (Kp // D), Kp // D)
-                    if kh == 0:
-                        ol.dot(q, w[:, 0:Kp], out=yt)
-                    else:
-                        ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
+                    ol.dot(q, w[:, kh * Kp:(kh + 1) * Kp], acc=yt)
                     if wlo is not None:
                         ol.dot(q, wlo[:, kh * Kp:(kh + 1) * Kp], acc=yt)
-                yt.set(f(yt + bias[None, :]) if f is not None else yt + bias[None, :])
+                if f is not None:
+                    yt.set(f(yt))
                 if res is not None:
                     yt.set(yt + ol.load(_out(res, oh, ow0, n, OW), out=rbuf[0:n, :]))
                 if fp is not None:
