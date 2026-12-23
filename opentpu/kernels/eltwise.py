@@ -27,6 +27,11 @@ BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a,
           "div": lambda a, b: a * ol.recip(b)}
 
 
+# Tiles a loop alternates between: the next tile's load (DMA) can run while this one is computed
+# (VPU) and stored -- with one tile the load waits for the store (write after read).
+PING = 2
+
+
 def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
     """Rows a tile so that `tiles` [R, N] tiles and a few [N] vectors fit TMEM (ACT_ROWS at
     most: the VPU's row block)."""
@@ -47,11 +52,12 @@ def rows_a_tile(N: int, tiles: int, reserve_vectors: int = 4) -> int:
 def unary(x, y, M: int, N: int, fn: str):
     """y [M, N] = fn(x)."""
     f = UNARY[fn]
-    R = rows_a_tile(N, 3 if fn in ("elu",) else 1)     # (ELU's max / exp2 / min live together)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
+    k = 3 if fn in ("elu",) else 1                     # (ELU's max / exp2 / min live together)
+    R = rows_a_tile(N, k * PING)
+    ts = [ol.empty([R, N], dense=True) for _ in range(PING if M > R else 1)]
+    for i, m0 in enumerate(range(0, M, R)):
         n = min(R, M - m0)
-        v = t[0:n, :]
+        v = ts[i % len(ts)][0:n, :]
         ol.load(x[m0:m0 + n, :], out=v)
         v.set(f(v))
         ol.store(y[m0:m0 + n, :], v)
@@ -67,17 +73,20 @@ def binary(a, b, y, M: int, N: int, op: str, brow: bool = False, bcol: bool = Fa
         f = BINARY["mul"]
     # Both inputs and the result of f(va, vb) are live before va.set copies it.
     # Reserving only two tiles exhausts TMEM for wide rows, e.g. SmolVLA base.
-    R = rows_a_tile(N, 3, reserve_vectors=1 if brow else 0)
-    ta = ol.empty([R, N], dense=True)
+    R = rows_a_tile(N, 3 * PING, reserve_vectors=1 if brow else 0)
+    ping = PING if M > R else 1
+    tas = [ol.empty([R, N], dense=True) for _ in range(ping)]
     if brow:
         bv = ol.load(b)
         if inv:
             bv = ol.recip(bv)
     else:
-        tb = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
+        tbs = [ol.empty([R, N], dense=True) for _ in range(ping)]
+    for i, m0 in enumerate(range(0, M, R)):
         n = min(R, M - m0)
-        va = ta[0:n, :]
+        va = tas[i % ping][0:n, :]
+        if not brow:
+            tb = tbs[i % ping]
         ol.load(a[m0:m0 + n, :], out=va)
         if brow:
             va.set(f(va, bv[None, :]))
@@ -173,11 +182,11 @@ def softmax_xy(x, px, py, y, M: int, N: int):
 def softmax(x, y, M: int, N: int):
     """y [M, N] = softmax over each row of x (an attention's scores, a classifier's logits): the
     row maximum subtracted, exp2 on the VPU, the sum's reciprocal."""
-    R = rows_a_tile(N, 2)
-    t = ol.empty([R, N], dense=True)
-    for m0 in range(0, M, R):
+    R = rows_a_tile(N, 2 * PING)
+    ts = [ol.empty([R, N], dense=True) for _ in range(PING if M > R else 1)]
+    for i, m0 in enumerate(range(0, M, R)):
         n = min(R, M - m0)
-        v = t[0:n, :]
+        v = ts[i % len(ts)][0:n, :]
         ol.load(x[m0:m0 + n, :], out=v)
         mx = ol.max(v, axis=1)
         v.set(ol.exp2((v - mx[:, None]) * ol.LOG2E))
