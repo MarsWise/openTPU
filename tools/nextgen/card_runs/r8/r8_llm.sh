@@ -45,7 +45,9 @@ case "$m" in
             # MemoryError, if any, now lists the parts), the program 29968 words
   bonsai2-2b) set -- bonsai2 "$W/Ternary-Bonsai-2-2B-PTQ1_0.gguf" --wformat ternary_gsc --cap 256 --cos 0.995 ;;
             # PTQ1_0's trits as TMM GSC rows (lean: T5 off); ISA: cos 0.99968+, ' Paris'
-  granite)  set -- gguf "$W/granite-4.2-3b-Q4_K_M.gguf" --wformat mix --formats gateup=nvfp4,down=fp4 --cos 0.85 ;;
+  # 2026-12-24: gate / up in nvfp4 made row 0 (no context) KL 1.37 and the greedy text degenerate; down=fp4 alone: KL 0.032,
+  # rows cos >= 0.986, 4.68 tok/s (int8 throughout: KL 0.008, 4.56 tok/s; the old gateup=nvfp4,down=fp4: 5.17 tok/s)
+  granite)  set -- gguf "$W/granite-4.2-3b-Q4_K_M.gguf" --wformat mix --formats down=fp4 --cos 0.97 ;;
   # 2026-12-02, the expert models (r8_fetch_experts.sh): Hugging Face checkpoints through load_spec
   # (Llama: HamAI-Science; Qwen2 with its q / k / v biases: Qwen2-Math, R1-Distill, DeepScaleR, Qwen2.5-Coder)
   hamai-science-1b|qwen2-math-1.5b|r1-distill-1.5b|deepscaler-1.5b|qwen25-coder-1.5b|qwen25-coder-3b)
