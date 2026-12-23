@@ -1143,3 +1143,11 @@ separate confirmation before any PCIe-changing operation.
 - Numerics: the device attention keeps K/V in int8 (1-2% relative error per attention layer); the audio encoder's 7 attention layers accumulate it, and a 350x outlier channel makes the
   projector's LayerNorm amplify it (end-to-end projector cos 0.930; 0.9997 with the reference encoder output). A hi/lo K/V split would remove it at twice the K/V bytes: not built.
 - Evidence: ISA SIMULATED only; no card run yet.
+
+## 2026-12-21 .. 12-24 regression, firmware choice, elementwise and CNN speed (card: 61eee804-ddrfloor)
+
+- Firmware: 9ed3fdf7-ddrk8 (6-column DDR3 keep-out) passed 32 of 42 regression sections, then PaddleOCR-VL hit ECC_DED and the card sent a malformed TLP (AER Fatal MalfTLP; endpoint left Mem- BusMaster-). 61eee804 reloaded by the user: all 42 sections pass (row-0 / row-4 accuracy rules aside). 61eee804 stays the main firmware. Board.info raises CardNotResponding on all-ones registers (tools built configs from 0xFFFFFFFF and were OOM-killed).
+- Elementwise (kernels/eltwise): ol.empty's padded rows made a tile 16 DMA instructions, and the in-order DMA queued the next tile's load behind this tile's store. Dense tiles + software pipelining (stream_rows): add 0.613 -> 0.383, silu 0.583 -> 0.376, softmax 1.344 -> 1.164 cycles/element; what is left is TMEM's 16 accesses a cycle (a wider VPU would not help). Resident graphs did not change (their time is in MXU programs and copies).
+- Whisper turbo graph: one int8 pass instead of wsplit hi + lo (4 clips: transcripts = fp32): encoder 31.5 -> 23.4 s, image 1339 -> 727 MiB. A decoder step (305 ms) is host-bound (graph 44, compile 106, chain 138, card 16 ms): the t-dependent programs; the fix is the loop on the card.
+- YOLO26n graph 344 -> 311 ms a frame (mAP 0.5214, ORT 0.5321): space-to-depth stem, conv row prefetch, MM interleave. tools/cnn_op_profile.py (+ --trace) shows the rest: one DMA instruction a pixel where a concatenation's channel slice spaces pixels (DMA 74 % busy), QACT ~370 cycles a tile. Next: a 2-D DMA (RTL) or a channel-blocked concat layout.
+- Granite-4.2-3B: down=fp4 only (row 0 KL 1.43 -> 0.032).
