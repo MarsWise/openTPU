@@ -45,11 +45,39 @@ def group_of(op) -> str:
     return op.kind
 
 
+def traced(op, st, cfg) -> None:
+    """The traced records of one op's run, summarized (opentpu.profile)."""
+    from opentpu.host.hwlens import records_to_trace
+    from opentpu.profile import parse
+    t = st["trace"]
+    progs = [op.prog]
+    p = parse(records_to_trace(t["records"], progs), cfg, progs, op.name)
+    n = len(p.recs)
+    last = max((r.end for r in p.recs if r.end >= 0), default=0)
+    print(f"TRACE {op.name}: {n} instructions traced over the first {last} cycles "
+          f"(run {st['cycles']}; lost {t.get('lost')}, drop {t.get('drop')})")
+    busy = p.unit_busy(0)
+    print("  units busy (share of the traced span): " + "  ".join(
+        f"{k} {100 * v / max(last, 1):.0f}%" for k, v in busy.items() if v))
+    print(f"  {'class':22s} {'count':>6s} {'busy/ins':>9s} {'dep wait':>9s} {'unit wait':>9s}")
+    for k, v in sorted(p.by_class(0).items(), key=lambda kv: -kv[1]["busy"]):
+        c = max(v["count"], 1)
+        print(f"  {k[:22]:22s} {v['count']:6d} {v['busy'] / c:9.1f} {v['wait_dep'] / c:9.1f} {v['wait_unit'] / c:9.1f}")
+    g = p.mxu_gaps(0)
+    tot = sum(g["blame"].values())
+    print(f"  MXU idle between MMs: {tot} cycles in {len(g['gaps'])} gaps; blamed on:")
+    for (name, pc), cyc in sorted(g["blame"].items(), key=lambda kv: -kv[1])[:6]:
+        print(f"    {name} (pc {pc}): {cyc}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("model")
     ap.add_argument("--dev", default="/dev/xdma0")
     ap.add_argument("--json")
+    ap.add_argument("--trace", action="append", default=[],
+                    help="an op's name (substring): its run traced (the card's trace buffer, the first records) and "
+                         "summarized: units' busy share, per instruction class the waits, the MXU's gaps by blame")
     a = ap.parse_args()
     from opentpu import onnx_cnn as O, onnx_graph as OG
     from opentpu.host import memcal
@@ -74,8 +102,11 @@ def main() -> int:
     total = 0
     for op in pl.ops:
         board.load(at, op.prog)
-        st = board.run(timeout=60.0)
+        tr = any(t in op.name for t in a.trace)
+        st = board.run(timeout=60.0, trace={"keep": "first"} if tr else None)
         c = int(st["cycles"])
+        if tr:
+            traced(op, st, cfg)
         m = macs_of(op)
         total += c
         k = group_of(op)
