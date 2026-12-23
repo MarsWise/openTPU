@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def macs_of(op) -> int:
     from opentpu.kernels import conv as C
+    if op.inp is None or op.out is None:
+        return 0
     ib, ov = op.inp.buf, op.out
     if op.kind == "conv":
         K, s, pad = op.p["K"], op.p["stride"], op.p["pad"]
@@ -35,8 +37,7 @@ def macs_of(op) -> int:
 
 
 def group_of(op) -> str:
-    ib = op.inp.buf
-    if op.kind in ("conv", "dw"):
+    if op.inp is not None and op.kind in ("conv", "dw"):
         K, s = op.p["K"], op.p["stride"]
         cin = op.inp.C
         cb = "Cin<=32" if cin <= 32 else "Cin<=64" if cin <= 64 else "Cin<=128" if cin <= 128 else "Cin>128"
@@ -81,8 +82,9 @@ def main() -> int:
         grp[k][0] += 1
         grp[k][1] += c
         grp[k][2] += m
-        rows.append({"name": op.name, "kind": op.kind, "group": k, "cin": op.inp.C, "cout": op.out.C,
-                     "H": op.inp.buf.H, "W": op.inp.buf.W, "p": {kk: v for kk, v in op.p.items()
+        rows.append({"name": op.name, "kind": op.kind, "group": k, "cin": op.inp.C if op.inp else 0,
+                     "cout": op.out.C if op.out else 0,
+                     "H": op.inp.buf.H if op.inp else 0, "W": op.inp.buf.W if op.inp else 0, "p": {kk: v for kk, v in op.p.items()
                                                                   if isinstance(v, (int, str))},
                      "instructions": len(op.prog), "cycles": c, "macs": m})
     khz = info.get("core_khz") or 133333
