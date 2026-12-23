@@ -118,7 +118,7 @@ def extend(lo, g=None, K: int = 300, size: float | None = None):
             raise NotImplementedError(f"YOLO26 head: {bn} / {cn} are not a level's box / class convolutions")
         levels.append((vb, vc))
     inp = pl.inputs[lo.inp]
-    size = float(size or inp.W)
+    size = float(size or getattr(pl, "input_size", {}).get(lo.inp, (inp.H, inp.W))[1])
     N = sum(v.buf.H * v.buf.W for v, _ in levels)
     ncls = levels[0][1].C
     if ncls + 4 > TC:

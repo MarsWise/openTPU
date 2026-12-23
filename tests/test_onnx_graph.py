@@ -181,3 +181,57 @@ def test_c2f_concat_without_copies_on_isa(tmp_path):
     got = OG.read_output(lo.plan, lo.plan.run_isa(cfg, img), lo.outputs["y"])
     cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
     assert cos > 0.999, cos
+
+
+class Stem(nn.Module):
+    """A YOLO-style stem (3x3 / 2 on 3 channels, SiLU) and a second 3x3 / 2."""
+
+    def __init__(self):
+        super().__init__()
+        self.c0 = nn.Sequential(nn.Conv2d(3, 16, 3, 2, 1), nn.SiLU())
+        self.c1 = nn.Sequential(nn.Conv2d(16, 32, 3, 2, 1), nn.SiLU())
+
+    def forward(self, x):
+        return self.c1(self.c0(x))
+
+
+@pytest.mark.parametrize("s2d", [True, False])
+def test_stem_space_to_depth_on_isa(tmp_path, s2d, monkeypatch):
+    """The stem lowered as space-to-depth (a 2x2 / 1 conv over [H/2 + 1, W/2 + 1, 12]) equals the
+    model, as the plain 3x3 / 2 lowering does."""
+    from opentpu import onnx_cnn as O, onnx_graph as OG
+    from opentpu.isasim import lean_config
+    monkeypatch.setattr(OG, "S2D_STEM", s2d)
+    torch.manual_seed(0)
+    p = tmp_path / "stem.onnx"
+    torch.onnx.export(Stem().eval(), torch.randn(1, 3, 32, 48), str(p), opset_version=18,
+                      input_names=["x"], output_names=["y"], dynamo=False)
+    g = O.load(str(p))
+    cfg = lean_config(DRAM_BYTES=1 << 26)
+    lo = OG.build(g, cfg)
+    assert (lo.inp in lo.plan.s2d) == s2d
+    stem = lo.plan.ops[0]
+    assert (stem.p["K"], stem.p["stride"], stem.p["pad"]) == ((2, 1, 0) if s2d else (3, 2, 1))
+    x = np.random.default_rng(2).standard_normal((1, 3, 32, 48)).astype(np.float32)
+    want = O.run(g, x)["y"]
+    img = lo.plan.image(lo.plan.size, cfg.D)
+    OG.put_input(lo, img, x)
+    out = lo.plan.run_isa(cfg, img)
+    got = OG.read_output(lo.plan, out, lo.outputs["y"])
+    cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
+    assert got.shape == want.shape
+    assert cos > 0.999, cos
+
+
+def test_space_to_depth_layout():
+    from opentpu import onnx_graph as OG
+    x = np.arange(4 * 6 * 2, dtype=np.float32).reshape(4, 6, 2)
+    z = OG.space_to_depth(x)
+    assert z.shape == (3, 4, 8)
+    for j in range(3):
+        for k in range(4):
+            for di in range(2):
+                for dj in range(2):
+                    h, w = 2 * j + di - 1, 2 * k + dj - 1
+                    v = x[h, w] if 0 <= h < 4 and 0 <= w < 6 else np.zeros(2)
+                    assert np.array_equal(z[j, k, (di * 2 + dj) * 2:(di * 2 + dj + 1) * 2], v)

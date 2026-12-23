@@ -155,6 +155,10 @@ def needed(g: O.Graph, outputs) -> set:
     return need
 
 
+# lower(): a graph-input 3x3 stride-2 convolution of <= 4 channels (a CNN's stem) as space-to-depth
+S2D_STEM = True
+
+
 def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
     """outputs: the tensors the device graph ends at (default the graph's own); the nodes after
     them are the caller's (host_tail)."""
@@ -178,6 +182,8 @@ def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
     _, c, h, w = g.shapes[inp]
     b = pl.buf(inp, h, w, c)
     pl.inputs[inp] = b
+    pl.input_size = {inp: (h, w)}             # (the image's size: the stem below may change the buffer's shape)
+    pl.s2d = {}
     env[inp] = G.Val(b)
     flat: dict[str, str] = {}                 # Flatten output -> the [1, 1, C] value it views
 
@@ -226,6 +232,28 @@ def lower(g: O.Graph, D: int, wsplit: bool = False, outputs=None) -> Lowered:
                     not in ("NOTSET", b"NOTSET"):
                 raise NotImplementedError(f"Conv {n.name}: kernel {kh}x{kw}, strides {st}, pads {pd}")
             x = whole(x, n.name)
+            s2d = (S2D_STEM and grp == 1 and x.buf is b and kh == 3 and st[0] == 2 and pd[0] == 1 and cg <= 4
+                   and b.H % 2 == 0 and b.W % 2 == 0 and len(uses.get(inp, [])) == 1)
+            if s2d:
+                # the stem as space-to-depth: a 3x3 stride-2 convolution of the image (pad 1) is a 2x2
+                # stride-1 one (pad 0) over z [H/2 + 1, W/2 + 1, 4 C], z[j, k, (di, dj, c)] =
+                # x[2j + di - 1, 2k + dj - 1, c] (laid out by put_input, as the padding is): one kernel
+                # row of 2 x 4C values instead of 3 x C in a 128-wide K block, 2 MMs a tile instead
+                # of 3, and the patches roll (stride 1)
+                b2 = pl.buf(f"{inp}.s2d", b.H // 2 + 1, b.W // 2 + 1, 4 * cg)
+                pl.inputs[inp] = b2
+                pl.s2d[inp] = cg
+                env[inp] = x = G.Val(b2)
+                w2 = np.zeros((co, 4 * cg, 2, 2), np.float32)
+                for a_ in range(2):
+                    for b_ in range(2):
+                        for di in range(2):
+                            for dj in range(2):
+                                if 2 * a_ + di < 3 and 2 * b_ + dj < 3:
+                                    w2[:, (di * 2 + dj) * cg:(di * 2 + dj + 1) * cg, a_, b_] = \
+                                        wt[:, :, 2 * a_ + di, 2 * b_ + dj]
+                wt, kh, st, pd = w2, 2, [1, 1], [0, 0, 0, 0]
+                count("Conv stem as space-to-depth 2x2 (MXU conv2d; the image laid out by the host)")
             out_name, act = n.outputs[0], "none"
             if out_name in relu:
                 act = "relu"
@@ -486,8 +514,21 @@ def read_output(plan: G.Plan, img: np.ndarray, v: G.Val) -> np.ndarray:
 
 
 def put_input(lo: Lowered, img: np.ndarray, x: np.ndarray) -> None:
-    """NCHW batch-1 input into its buffer."""
-    lo.plan.put_input(img, lo.inp, np.transpose(np.asarray(x, np.float32)[0], (1, 2, 0)))
+    """NCHW batch-1 input into its buffer (space-to-depth for a stem lowered so: lower's S2D_STEM)."""
+    xh = np.transpose(np.asarray(x, np.float32)[0], (1, 2, 0))
+    if lo.inp in getattr(lo.plan, "s2d", {}):
+        xh = space_to_depth(xh)
+    lo.plan.put_input(img, lo.inp, xh)
+
+
+def space_to_depth(x: np.ndarray) -> np.ndarray:
+    """[H, W, C] (H, W even) -> z [H/2 + 1, W/2 + 1, 4C], z[j, k, (di, dj, c)] = x[2j + di - 1, 2k + dj - 1, c]
+    (zero outside): the stem's input for its 2x2 stride-1 form."""
+    H, W, C = x.shape
+    Hz, Wz = H // 2 + 1, W // 2 + 1
+    xp = np.zeros((2 * Hz, 2 * Wz, C), np.float32)
+    xp[1:H + 1, 1:W + 1] = x
+    return np.ascontiguousarray(xp.reshape(Hz, 2, Wz, 2, C).transpose(0, 2, 1, 3, 4).reshape(Hz, Wz, 4 * C))
 
 
 def host_tail(g: O.Graph, lo: Lowered, vals: dict) -> dict:
