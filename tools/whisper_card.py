@@ -119,10 +119,20 @@ def decoder_graph(a, m, e, runner, board, cov, prompt, max_new):
     t1 = time.time()
     emb = sd["model.decoder.embed_tokens.weight"]
     ids, t = list(prompt), 0
+    split = {"graph": 0.0, "compile": 0.0, "chain": 0.0, "run": 0.0}
     while t < len(ids) and t < 448:
+        s0 = time.time()
         ds = Decoder(cfg, sd, e.out, base, t, first=(t == len(prompt) - 1), **kw)
         board.write(ds.tok.addr, np.ascontiguousarray(emb[ids[t]], np.float32).view(np.uint8))
-        st = RS.ChainPlan(board, None, at, words=words_of(ds.g)).run(board)
+        s1 = time.time()
+        wd = words_of(ds.g)
+        s2 = time.time()
+        cp = RS.ChainPlan(board, None, at, words=wd)
+        s3 = time.time()
+        st = cp.run(board)
+        s4 = time.time()
+        for k, v in zip(split, (s1 - s0, s2 - s1, s3 - s2, s4 - s3)):
+            split[k] += v
         cyc += st["cycles"]
         if t >= len(prompt) - 1:
             nxt = int(board.read(ds.am.addr, 8).view(np.float32)[1])
@@ -134,7 +144,8 @@ def decoder_graph(a, m, e, runner, board, cov, prompt, max_new):
     khz = board.info().get("core_khz") or 133333
     n = len(ids) - len(prompt)
     print(f"TIMING decoder graphs: prep {t1 - t0:.1f} s; {t + 1} steps in {t2 - t1:.1f} s ({(t2 - t1) / max(t + 1, 1) * 1e3:.0f} ms a step), "
-          f"card busy {cyc / khz / 1e3:.1f} s; {n} tokens generated", flush=True)
+          f"card busy {cyc / khz / 1e3:.1f} s; {n} tokens generated; a step's host time: "
+          + ", ".join(f"{k} {v / max(t + 1, 1) * 1e3:.0f} ms" for k, v in split.items()), flush=True)
     V, d = emb.shape
     cov.add("device", "decoder graphs (resident: cross K / V, self / cross attention, MLPs, logits, argmax)",
             int((t + 1) * (dp.layers * (8 * d * d + 2 * d * 5120) + V * d)))
