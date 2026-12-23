@@ -37,27 +37,27 @@ def k_empty(x, y, M: int, N: int):
 
 
 @ol.jit
-def k_load(x, y, M: int, N: int, R: int):
+def k_load(x, y, M: int, N: int, R: int, dense: bool = False):
     """M rows loaded R at a time into one tile; one tile stored."""
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=dense)
     for i in ol.range(M // R):
         ol.load(x[i * R:i * R + R, :], out=t)
     ol.store(y[0:R, :], t)
 
 
 @ol.jit
-def k_store(x, y, M: int, N: int, R: int):
+def k_store(x, y, M: int, N: int, R: int, dense: bool = False):
     """One tile loaded; M rows stored R at a time."""
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=dense)
     ol.load(x[0:R, :], out=t)
     for i in ol.range(M // R):
         ol.store(y[i * R:i * R + R, :], t)
 
 
 @ol.jit
-def k_copy(x, y, M: int, N: int, R: int):
+def k_copy(x, y, M: int, N: int, R: int, dense: bool = False):
     """Load then store each tile, in order (no overlap)."""
-    t = ol.empty([R, N])
+    t = ol.empty([R, N], dense=dense)
     for i in ol.range(M // R):
         ol.load(x[i * R:i * R + R, :], out=t)
         ol.store(y[i * R:i * R + R, :], t)
@@ -99,10 +99,10 @@ def k_vpu(x, z, y, M: int, N: int, R: int, op: str, reps: int):
 
 
 @ol.jit
-def k_add_serial(x, z, y, M: int, N: int, R: int):
+def k_add_serial(x, z, y, M: int, N: int, R: int, dense: bool = False):
     """y = x + z tile by tile: load both, add, store (eltwise.binary's order)."""
-    a = ol.empty([R, N])
-    b = ol.empty([R, N])
+    a = ol.empty([R, N], dense=dense)
+    b = ol.empty([R, N], dense=dense)
     for i in ol.range(M // R):
         ol.load(x[i * R:i * R + R, :], out=a)
         ol.load(z[i * R:i * R + R, :], out=b)
@@ -111,11 +111,11 @@ def k_add_serial(x, z, y, M: int, N: int, R: int):
 
 
 @ol.jit
-def k_add_pingpong(x, z, y, M: int, N: int, R: int):
+def k_add_pingpong(x, z, y, M: int, N: int, R: int, dense: bool = False):
     """y = x + z with two tile pairs alternating, so tile i+1's loads can run while tile i is
     added and stored (if the sequencer overlaps them)."""
-    A = [ol.empty([R, N]), ol.empty([R, N])]
-    B = [ol.empty([R, N]), ol.empty([R, N])]
+    A = [ol.empty([R, N], dense=dense), ol.empty([R, N], dense=dense)]
+    B = [ol.empty([R, N], dense=dense), ol.empty([R, N], dense=dense)]
     for j in ol.range(M // (2 * R)):
         for s in ol.static_range(2):
             r0 = (2 * j + s) * R
@@ -187,22 +187,23 @@ def main() -> int:
     emit("fixed cost (launch, 1-row load + store)", c, None)
     fixed = c
 
-    for M in a.M:
+    for M, dense in [(m, d) for m in a.M for d in (False, True)]:
+        tag = " dense" if dense else ""
         x = rng.standard_normal((M, N)).astype(np.float32)
         z = rng.standard_normal((M, N)).astype(np.float32)
-        c, _ = run(k_load, M, (R, N), x=x, M=M, N=N, R=R)
-        emit(f"DDR load only [{M}x{N}]", c - fixed, M * N, 4 * M * N, tile_rows=R)
-        c, _ = run(k_store, M, (M, N), x=x, M=M, N=N, R=R)
-        emit(f"DDR store only [{M}x{N}]", c - fixed, M * N, 4 * M * N, tile_rows=R)
-        c, y = run(k_copy, M, (M, N), x=x, M=M, N=N, R=R)
+        c, _ = run(k_load, M, (R, N), x=x, M=M, N=N, R=R, dense=dense)
+        emit(f"DDR load only [{M}x{N}]{tag}", c - fixed, M * N, 4 * M * N, tile_rows=R)
+        c, _ = run(k_store, M, (M, N), x=x, M=M, N=N, R=R, dense=dense)
+        emit(f"DDR store only [{M}x{N}]{tag}", c - fixed, M * N, 4 * M * N, tile_rows=R)
+        c, y = run(k_copy, M, (M, N), x=x, M=M, N=N, R=R, dense=dense)
         assert np.array_equal(y, x), "copy mismatch"
-        emit(f"load+store serial [{M}x{N}]", c - fixed, M * N, 8 * M * N, tile_rows=R)
-        c, y = run(k_add_serial, M, (M, N), x=x, z=z, M=M, N=N, R=R)
+        emit(f"load+store serial [{M}x{N}]{tag}", c - fixed, M * N, 8 * M * N, tile_rows=R)
+        c, y = run(k_add_serial, M, (M, N), x=x, z=z, M=M, N=N, R=R, dense=dense)
         assert np.allclose(y, x + z, rtol=1e-5, atol=1e-5), "serial add mismatch"
-        emit(f"add serial (load a, load b, add, store) [{M}x{N}]", c - fixed, M * N, 12 * M * N, tile_rows=R)
-        c, y = run(k_add_pingpong, M, (M, N), x=x, z=z, M=M, N=N, R=R)
+        emit(f"add serial (load a, load b, add, store) [{M}x{N}]{tag}", c - fixed, M * N, 12 * M * N, tile_rows=R)
+        c, y = run(k_add_pingpong, M, (M, N), x=x, z=z, M=M, N=N, R=R, dense=dense)
         assert np.allclose(y, x + z, rtol=1e-5, atol=1e-5), "ping-pong add mismatch"
-        emit(f"add ping-pong (2 tile pairs) [{M}x{N}]", c - fixed, M * N, 12 * M * N, tile_rows=R)
+        emit(f"add ping-pong (2 tile pairs) [{M}x{N}]{tag}", c - fixed, M * N, 12 * M * N, tile_rows=R)
 
     x = rng.standard_normal((R, N)).astype(np.float32)
     z = (rng.random((R, N)).astype(np.float32) + 0.5)
