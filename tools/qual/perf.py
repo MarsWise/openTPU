@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--prompt", type=int, default=512, help="prefill tokens")
     ap.add_argument("--tokens", type=int, default=64, help="decode tokens")
     a = ap.parse_args()
+    from opentpu import progcache as _pc
+    _pc.default_on()               # (a model's programs compiled once: ~/otpu-cache)
     m, wf, hf = a.model, a.wformat, (a.head_format if a.head_format not in (None, "-") else None)
     path = model_dir(m)
     spec, tok = load_spec(path), AutoTokenizer.from_pretrained(path)

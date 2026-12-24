@@ -1189,6 +1189,9 @@ def main(argv=None):
                           "for: spin (the default), sleep S seconds, or predict each gap "
                           "(docs/offload.md 10.10): less host CPU, the same speed on Gen2")
     a = ap.parse_args(argv)
+    if a.backend == "board":
+        from opentpu import progcache as _pc
+        _pc.default_on()           # (a model's programs compiled once: ~/otpu-cache)
     if a.vision_device_prep_mib is not None and a.vision_device_prep_mib <= 0:
         ap.error("--vision-device-prep-mib must be positive")
     if a.strict_fpga_only and a.host_first_token:

@@ -272,6 +272,8 @@ def main() -> int:
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args()
+    from opentpu import progcache as _pc
+    _pc.default_on()               # (a model's programs compiled once: ~/otpu-cache)
     _PL = ST.Placement.from_args("llm_card", a)
     _PL.host("tokenizer / prompt ids", "text")
     _PL.host("fp32 reference logits (a check)", "check", "not part of the run")

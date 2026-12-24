@@ -71,6 +71,23 @@ _mem: dict = {}
 _SRC: str | None = None
 
 
+def default_on() -> None:
+    """The card tools' default (otpu-chat --backend board, tools/llm_card.py, whisper_card.py,
+    qual/perf.py): the program and image caches on in ~/otpu-cache when OTPU_PROG_CACHE /
+    OTPU_IMG_CACHE are unset (0 turns either off), so only a model's first run compiles (TTFT
+    12-60 s cold, 0.3-0.6 s warm on the card). Not under pytest: tests keep their own caches."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    for var, sub in (("OTPU_PROG_CACHE", "prog"), ("OTPU_IMG_CACHE", "img")):
+        if var not in os.environ:
+            d = Path.home() / "otpu-cache" / sub
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
+            os.environ[var] = str(d)
+
+
 def enabled() -> bool:
     """An Engine's default prog_cache."""
     return os.environ.get("OTPU_PROG_CACHE", "0") != "0"
