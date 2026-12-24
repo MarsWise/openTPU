@@ -1889,6 +1889,10 @@ class Builder:
         if not by_row:
             ra, imm = self.addr(t.base)
             self.emit(I.ld(imm, out.base, t.shape[0] * t.shape[1], ra=ra, comment="load"))
+        elif getattr(self.cfg, "DMA2D", False) and 1 < t.shape[0] <= I.DMA2D_MAX_ROWS:
+            ra, imm = self.addr(t.base)        # one 2-D LD: rows 4 * strides[0] bytes apart
+            self.emit(I.ld(imm, out.base, t.shape[1], ra=ra, rows=t.shape[0],
+                           srs=4 * t.strides[0], drs=out.rs, comment="load rows 2-D"))
         else:
             for r in builtins.range(t.shape[0]):
                 ra, imm = self.addr(t.base + r * 4 * t.strides[0])
@@ -1932,6 +1936,15 @@ class Builder:
         if len(t.shape) == 2 and t.strides[1] != 1:
             raise CompileError("stores must be row-major")
         merged = rows > 1 and x.contiguous and rstride == x.cols
+        if not merged and 1 < rows <= I.DMA2D_MAX_ROWS and getattr(self.cfg, "DMA2D", False):
+            ra, imm = self.addr(t.base)        # one 2-D ST: rows 4 * rstride bytes apart
+            self.emit(I.st(imm, x.base, x.cols, ra=ra, rows=rows, srs=4 * rstride, drs=x.rs,
+                           comment="store rows 2-D"))
+            if t.host is not None:
+                for r in builtins.range(rows):
+                    for off in _store_offsets(Affine.of(t.offset) + r * rstride):
+                        self.stores.append((t.host, off, x.cols))
+            return
         for r in builtins.range(1 if merged else rows):
             base = t.base + r * 4 * rstride
             ra, imm = self.addr(base)

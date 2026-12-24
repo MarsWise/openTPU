@@ -237,8 +237,20 @@ def f2i(bits: int) -> int:
     return u32(-v if bits >> 31 else v)
 
 
-def ld(dram, tmem, nwords, ra=0, rb=0, comment=""):
-    return Instr(LD, ra=ra, rb=rb, w=_w(dram, tmem, nwords), comment=comment)
+DMA2D_MAX_ROWS = 65535               # LD / ST 2-D (Config.DMA2D): rows a transfer
+
+
+def _rows2d(rows, srs, drs):
+    _check(0 <= rows <= DMA2D_MAX_ROWS and (rows > 1 or (srs == 0 and drs == 0)),
+           f"LD / ST 2-D: rows {rows} (0..{DMA2D_MAX_ROWS}; the strides only with rows > 1)")
+    return (rows, srs, drs) if rows > 1 else ()
+
+
+def ld(dram, tmem, nwords, ra=0, rb=0, comment="", rows=0, srs=0, drs=0):
+    """LD: T[R[rb] + tmem + c] = M32[R[ra] + dram + 4c] for c < nwords. 2-D (rows > 1, Config.DMA2D,
+    docs/nextgen/DMA2D_DESIGN.md): row r moves nwords words from dram + r * srs (bytes) to
+    tmem + r * drs (words); rows 0 or 1 (w4..w6 zero) is the 1-D transfer every program had."""
+    return Instr(LD, ra=ra, rb=rb, w=_w(dram, tmem, nwords, *_rows2d(rows, srs, drs)), comment=comment)
 
 
 LDX_MAX_COLS = 4096                  # LDX: words per row
@@ -262,8 +274,10 @@ def ldx(dram, tmem, idx, rows, cols, srs, drs, nrows, raw=False, ra=0, rb=0, rc=
                  w=_w(dram, tmem, idx, rows | (cols << 16), srs, drs, nrows), comment=comment)
 
 
-def st(dram, tmem, nwords, ra=0, rb=0, comment=""):
-    return Instr(ST, ra=ra, rb=rb, w=_w(dram, tmem, nwords), comment=comment)
+def st(dram, tmem, nwords, ra=0, rb=0, comment="", rows=0, srs=0, drs=0):
+    """ST: M32[R[ra] + dram + 4c] = T[R[rb] + tmem + c] for c < nwords; 2-D as LD's (row r: DRAM
+    dram + r * srs bytes, TMEM tmem + r * drs words)."""
+    return Instr(ST, ra=ra, rb=rb, w=_w(dram, tmem, nwords, *_rows2d(rows, srs, drs)), comment=comment)
 
 
 DSTEP_LANES = 8                      # DSTEP: state words per cycle (timing only)

@@ -43,6 +43,7 @@ class Config:
     QST4: bool = False       # QST Q4: 4-bit ROW rows (a 4-bit K cache; CAPS2 bit13)
     QST6: bool = False       # QST Q6: 6-bit ROW rows as a nibble and a 2-bit plane (CAPS2 bit18)
     LDX: bool = False        # LDX, the DMA's indexed row gather from DRAM (CAPS2 bit14)
+    DMA2D: bool = False      # LD / ST of rows x stride in one instruction (CAPS2 bit22; DMA2D_DESIGN.md)
     TD5: bool = False        # TMM T5: dense trits, five a byte (opentpu/trits.py; CAPS2 bit15)
     VBFLY: bool = False      # VOP BFLY, the Hadamard butterfly stage (kernels/hadamard.py; CAPS2 bit16)
     VAFF: bool = False       # VOP AFF, the fused row/column affine (LayerNorm, RMSNorm; CAPS2 bit17)
@@ -290,6 +291,22 @@ class Slice:
                                f"({ins.comment})")
             if ins.rd:
                 self.R[ins.rd] = v
+            return
+        if op in (I.LD, I.ST) and w[3] > 1:
+            if not getattr(self.cfg, "DMA2D", False):
+                raise SimError(f"{'LD' if op == I.LD else 'ST'} 2-D at pc {self.pc}: the target has no "
+                               f"DMA2D (Config.DMA2D)")
+            d = (self.reg(ins.ra) + w[0]) & 0xFFFFFFFF
+            t = (self.reg(ins.rb) + w[1]) & 0xFFFFFFFF
+            n, rows = w[2], w[3]
+            r = np.arange(rows, dtype=np.int64)[:, None]
+            c = np.arange(n, dtype=np.int64)[None, :]
+            wi = self._widx(((d + r * w[4] + 4 * c) & 0xFFFFFFFF).reshape(-1))
+            ti = self._tidx(((t + r * w[5] + c) & 0xFFFFFFFF).reshape(-1))
+            if op == I.LD:
+                self.tmem[ti] = self.m32[wi]
+            else:
+                self.m32[wi] = self.tmem[ti]
             return
         if op == I.LD:
             d = (self.reg(ins.ra) + w[0]) & 0xFFFFFFFF

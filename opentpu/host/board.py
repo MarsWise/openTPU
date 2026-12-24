@@ -1667,6 +1667,7 @@ def check_hash(info: dict, cfg=None) -> None:
                            TATAN=bool((info.get("caps2") or {}).get("tatan")),
                            QST4=bool((info.get("caps2") or {}).get("qst4")),
                            LDX=bool((info.get("caps2") or {}).get("ldx")),
+                           DMA2D=bool((info.get("caps2") or {}).get("dma2d")),
                            TD5=bool((info.get("caps2") or {}).get("td5")),
                            VBFLY=bool((info.get("caps2") or {}).get("vbfly")),
                            VAFF=bool((info.get("caps2") or {}).get("vaff")),

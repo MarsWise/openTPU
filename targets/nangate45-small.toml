@@ -32,6 +32,7 @@ TCQ = false                       # TMM CQ, codebook LUT weights (CAPS2 bit11)
 TATAN = false                     # TFN atan on [0, 1] (table 8) (CAPS2 bit12)
 QST4 = false                      # QST Q4, 4-bit ROW rows (CAPS2 bit13)
 LDX = false                       # LDX indexed row gather (CAPS2 bit14)
+DMA2D = false
 TD5 = false                       # TMM T5 dense trits (CAPS2 bit15)
 VBFLY = false                     # VOP BFLY, the Hadamard butterfly stage (CAPS2 bit16)
 VAFF = false                      # VOP AFF, the fused row/column affine (CAPS2 bit17)

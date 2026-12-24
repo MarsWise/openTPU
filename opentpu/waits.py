@@ -183,7 +183,12 @@ def footprint(ins: I.Instr, R, D: int = 128, S: int = 1) -> Fp:
     w = resolve(ins, R)
     c = [x[0] for x in w]          # immediates (the fields the RTL does not resolve)
     rd, wr = [], []
-    if op == I.LD:
+    if op in (I.LD, I.ST) and c[3] > 1:    # 2-D: rows x (stride, words) on each side
+        dram = _mk_product_span(SP_DRAM, w[0], c[3] - 1, c[4], c[2] << 2)
+        tm = _mk_product_span(SP_TMEM, w[1], c[3] - 1, c[5], c[2])
+        (rd if op == I.LD else wr).append(dram)
+        (wr if op == I.LD else rd).append(tm)
+    elif op == I.LD:
         rd.append([(SP_DRAM, 0, M32)] if c[2] >> 30 else _mk(SP_DRAM, w[0], c[2] << 2))
         wr.append(_mk(SP_TMEM, w[1], c[2]))
     elif op == I.LDX:
