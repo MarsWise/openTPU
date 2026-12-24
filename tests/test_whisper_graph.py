@@ -34,8 +34,10 @@ def test_encoder_graph_matches_transformers(wsplit):
     assert cos > 0.999, cos
 
 
-def test_decoder_steps_match_transformers():
-    """The decoder graphs (prep once, a step a token) teacher-forced over 5 tokens against WhisperDecoder's logits."""
+@pytest.mark.parametrize("bucket", [None, 8])
+def test_decoder_steps_match_transformers(bucket):
+    """The decoder graphs (prep once, a step a token) teacher-forced over 5 tokens against WhisperDecoder's logits;
+    bucket: one step graph for every t of the bucket (row_at, the masked attention), its programs compiled once."""
     from opentpu import resident as RS
     from opentpu.isasim import lean_config
     from opentpu.whisper_graph import Decoder
@@ -58,15 +60,21 @@ def test_decoder_steps_match_transformers():
         img = np.zeros(1 << 27, np.uint8)
         img[eo.addr:eo.addr + 4 * 32 * 128] = enc[0].numpy().astype(np.float32).view(np.uint8).reshape(-1)
         base = -(-eg.top // 4096) * 4096
-        dp = Decoder(cfg, sd, eo, base, 0, Tmax=8, mode="prep", suppress=[3])
+        dp = Decoder(cfg, sd, eo, base, 0, Tmax=8, mode="prep", suppress=[3], bucket=bucket)
         dimg = dp.image()
         img[base:base + dimg.size] = dimg
         img, _ = RS.run_isa(cfg, dp.g.compile(), img)
         emb = sd["model.decoder.embed_tokens.weight"]
+        pos = sd["model.decoder.embed_positions.weight"]
+        progs = None
         for t, tk in enumerate(ids):
-            ds = Decoder(cfg, sd, eo, base, t, Tmax=8, suppress=[3])
+            ds = Decoder(cfg, sd, eo, base, t, Tmax=8, suppress=[3], bucket=bucket)
             img[ds.tok.addr:ds.tok.addr + 4 * 128] = emb[tk].astype(np.float32).view(np.uint8)
-            img, _ = RS.run_isa(cfg, ds.g.compile(), img)
+            if bucket:
+                for at, b in ds.step_inputs(t, pos):
+                    img[at:at + b.size] = b
+                progs = progs or ds.g.compile()         # (the same programs every step)
+            img, _ = RS.run_isa(cfg, progs if bucket else ds.g.compile(), img)
             got = ds.g.read(img, ds.logits)[0]
             keep = np.arange(got.size) != 3              # (the suppressed token: masked on the device)
             a, w = got[keep].astype(np.float64), want[t][keep].astype(np.float64)

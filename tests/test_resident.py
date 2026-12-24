@@ -751,3 +751,55 @@ def test_argmax_rows_on_the_device_matches_numpy_with_first_index_ties():
     r = g.read(img, y)
     assert [int(v) for v in r[:, 1]] == [int(v) for v in X.argmax(axis=1)]
     np.testing.assert_array_equal(r[:, 0], X.max(axis=1))
+
+
+def test_row_at_writes_the_indexed_row():
+    """Graph.row_at: the destination row from an fp32 word in DRAM (RLD), one program for every row."""
+    from opentpu.isasim import lean_config
+    c = lean_config(DRAM_BYTES=1 << 24)
+    rng = np.random.default_rng(0)
+    for t in (0, 5, 47):
+        g = RG.Graph(c)
+        src, idx, dst = g.tensor(1, 96), g.tensor(1, 1), g.tensor(48, 96)
+        g.row_at(src, dst, idx)
+        progs = g.compile()
+        img = g.image()
+        x = rng.standard_normal((1, 96)).astype(np.float32)
+        g.put(img, src, x)
+        g.put(img, idx, np.array([[t]], np.float32))
+        img, _ = RG.run_isa(c, progs, img)
+        out = g.read(img, dst)
+        assert np.array_equal(out[t], x[0])
+        assert not np.delete(out, t, axis=0).any()
+
+
+def test_masked_attention_over_a_bucket():
+    """Graph.attention(mask=): one query over a bucket of B cache rows, the keys past t masked by a
+    +inf / -inf row; equals softmax attention over the first t + 1 keys (Whisper's decoder step)."""
+    from opentpu.isasim import lean_config
+    c = lean_config(DRAM_BYTES=1 << 25)
+    H, dh, B = 4, 64, 64
+    d = H * dh
+    rng = np.random.default_rng(1)
+    for t in (0, 9, 63):
+        g = RG.Graph(c)
+        q, k, v, o = g.tensor(1, d), g.tensor(B, d), g.tensor(B, d), g.tensor(1, d)
+        m = g.tensor(1, B)
+        g.attention(q, k, v, H=H, KVH=H, dh=dh, groups=[(0, 1, B)], o=o, mask=m.rows())
+        progs = g.compile()
+        img = g.image()
+        Q = rng.standard_normal((1, d)).astype(np.float32)
+        K = rng.standard_normal((B, d)).astype(np.float32)
+        V = rng.standard_normal((B, d)).astype(np.float32)
+        mk = np.where(np.arange(B) <= t, np.inf, -np.inf).astype(np.float32)[None]
+        for tt, xx in ((q, Q), (k, K), (v, V), (m, mk)):
+            g.put(img, tt, xx)
+        img, _ = RG.run_isa(c, progs, img)
+        got = g.read(img, o)
+        want = np.zeros((1, d))
+        for h in range(H):
+            s = (Q[:, h * dh:(h + 1) * dh] @ K[:t + 1, h * dh:(h + 1) * dh].T) * dh ** -0.5
+            p = np.exp(s - s.max())
+            want[:, h * dh:(h + 1) * dh] = (p / p.sum()) @ V[:t + 1, h * dh:(h + 1) * dh]
+        cos = float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want))
+        assert cos > 0.999, (t, cos)

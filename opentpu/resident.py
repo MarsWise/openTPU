@@ -1143,7 +1143,7 @@ _graph_2d_ops()
 @ol.jit
 def attention_k(q, k, v, o, kv, H: int, KVH: int, dh: int, groups: tuple, scale: float,
                 block: int = 128, kv_heads: tuple | None = None, attend: bool = True,
-                kv_rows: tuple | None = None):
+                kv_rows: tuple | None = None, mask=None):
     """o rows = softmax(q k^T * scale) v per head (GQA), q [Lq, H*dh], k / v [Lk, KVH*dh] in
     PyTorch's [L, heads * d] rows, o [Lq, H*dh] likewise. groups: (r0, r1, n): query rows
     r0 .. r1 - 1 see keys 0 .. n - 1 (a prefix-LM / causal mask as groups of rows). The keys
@@ -1152,8 +1152,12 @@ def attention_k(q, k, v, o, kv, H: int, KVH: int, dh: int, groups: tuple, scale:
     heads this program quantizes into the scratch (None: all; (): none, an earlier program's);
     attend False: the quantization only (Graph.attention splits a long attention so). kv_rows:
     (r0, r1), the key rows this program quantizes (None: all; a multiple of act_rows apart:
-    SD 1.5 at 512 px, 4096 keys a head, takes several programs a head)."""
-    from .compiler import Affine, k_scale_bytes
+    SD 1.5 at 512 px, 4096 keys a head, takes several programs a head). mask: a DRAM row of the
+    keys' n floats, +inf where a key counts and -inf where not (the scores are min(s, mask):
+    attention.Blocks), the same for every query row; written by the host before the run (a
+    decoder step over a bucket of cache rows: Whisper's)."""
+    from .compiler import Affine, Tensor as _T, k_scale_bytes
+    from .kernels.attention import Blocks
     from .kernels.attention import _attend_heads
     from .kernels.sdpa import up, LOG2E
     from .kernels.vit import VitKV, vit_append
@@ -1204,8 +1208,11 @@ def attention_k(q, k, v, o, kv, H: int, KVH: int, dh: int, groups: tuple, scale:
 
             def emit(i, acc, den, out=out):
                 out[:, i * dh:(i + 1) * dh].set(acc[:, 0:dh] * ol.recip(den)[:, None])
+            lens = nk if mask is None else Blocks(
+                [(t0, min(blk, nk - t0), _T(Affine.of(mask.base) + 4 * t0, (min(blk, nk - t0),), (1,)))
+                 for t0 in range(0, nk, blk)])
             _attend_heads([lambda h=h: qh(h) for h in range(H)], cache,
-                          [h // rep for h in range(H)], nk, blk, sc, emit=emit)
+                          [h // rep for h in range(H)], lens, blk, sc, emit=emit)
             ol.store(o[r0:r0 + n, :], out)
             del out, qt
 
@@ -1223,7 +1230,7 @@ ATTN_QBLOCK_RUNS = 288
 def _attn_op():
     def attention(self, q: DT, k: DT, v: DT, H: int, KVH: int, dh: int, groups,
                   scale: float | None = None, o: DT | None = None, per_prog: int = 4,
-                  name: str = "attn", kv_at: int | None = None) -> DT:
+                  name: str = "attn", kv_at: int | None = None, mask: Tensor | None = None) -> DT:
         """Masked GQA attention as programs of `per_prog` row groups each (every program
         quantizes the keys again: the scratch is its own)."""
         from .kernels.sdpa import kv_words
@@ -1234,7 +1241,7 @@ def _attn_op():
         groups = [tuple(int(x) for x in gr) for gr in groups]
         sc = dh ** -0.5 if scale is None else scale
         args = dict(q=q.rows(), k=k.rows(), v=v.rows(), o=o.rows(), kv=kvt, H=H, KVH=KVH,
-                    dh=dh, scale=sc)
+                    dh=dh, scale=sc, **({} if mask is None else {"mask": mask}))
         R, G, D = self.cfg.act_rows, self.cfg.MCOLS, self.D
         lim = self.cfg.IMEM_WORDS // 8
         sizes = self.__dict__.setdefault("_attn_sizes", {})
@@ -1260,6 +1267,8 @@ def _attn_op():
             for i, g in enumerate(whole):       # (short: each program quantizes all the keys)
                 self.op(f"{name}.{i}", attention_k, **args, groups=g)
             return o
+        if mask is not None:
+            raise NotImplementedError(f"{name}: a masked attention split into several programs")
         # long (SmolVLA base's vision tower: 1024 queries and keys x 12 heads in one group, a
         # program of 154758 instructions; its text layers: 112 rows x 15 heads, 5617): the keys
         # quantized once by programs of a few KV heads, then the queries in programs of a few
@@ -1421,12 +1430,36 @@ def _tf_ops():
     def copy_view(self, src: Tensor, dst: Tensor, name="copy") -> None:
         self.op(name, copy_k, x=src, y=dst)
 
+    def row_at(self, src: DT, dst: DT, idx: DT, name="row_at") -> None:
+        """dst's row idx (an fp32 word in DRAM, written before the run) = src [1, C]: one program for
+        every row (row_at_k)."""
+        self.op(name, row_at_k, x=src.rows(), idx=idx.rows(), dst=dst.rows(), rows=dst.L)
+
     Graph.rms_norm, Graph.layer_norm, Graph.rope, Graph.scale, Graph.axpy = \
         rms_norm, layer_norm, rope, scale, axpy
-    Graph.mul, Graph.add_row, Graph.copy_view = mul, add_row, copy_view
+    Graph.mul, Graph.add_row, Graph.copy_view, Graph.row_at = mul, add_row, copy_view, row_at
 
 
 _tf_ops()
+
+
+@ol.jit
+def row_at_k(x, idx, dst, rows: int):
+    """dst[i] = x [1, C] for i = idx[0] (an fp32 word the host or an earlier program wrote): the row's
+    address from the word by RLD (times the row's bytes), so the program is the same for every i
+    (a decoder step's K / V into its cache row). rows: dst's rows (the RLD's bound)."""
+    from . import isa as I
+    from .compiler import Affine, DevVar, Tensor as _T
+    b = ol.current()
+    C = x.shape[-1]
+    t = ol.load(x)
+    iv = ol.load(idx)
+    b.check_live(iv)
+    rd = b.scratch()
+    rs = 4 * dst.strides[0]
+    b.emit(I.rld(rd, iv.base, mul=rs, bound=(0, (rows - 1) * rs), comment="the destination row"))
+    ol.store(_T(Affine.of(dst.base) + DevVar("row", rd), (1, C), (dst.strides[0], 1)), t)
+    b.unscratch(rd)
 
 
 @ol.jit

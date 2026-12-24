@@ -110,7 +110,8 @@ def decoder_graph(a, m, e, runner, board, cov, prompt, max_new):
                 cache[keys[i]] = w
         return [cache[k] for k in keys]
     t0 = time.time()
-    kw = dict(suppress=sup, begin_suppress=bsup, wsplit=a.wsplit)
+    kw = dict(suppress=sup, begin_suppress=bsup, wsplit=a.wsplit,
+              bucket=448 if a.decode_bucket else None)   # (the prep's allocation as the steps')
     dp = Decoder(cfg, sd, e.out, base, 0, mode="prep", **kw)
     board.write(base, dp.image())
     at = -(-(dp.g.top + (1 << 20)) // 4096) * 4096
@@ -120,15 +121,38 @@ def decoder_graph(a, m, e, runner, board, cov, prompt, max_new):
     emb = sd["model.decoder.embed_tokens.weight"]
     ids, t = list(prompt), 0
     split = {"graph": 0.0, "compile": 0.0, "chain": 0.0, "run": 0.0}
+    plans, last = {}, None                  # bucket mode: (bucket, first) -> (graph, chain plan), built once
+    pos_tab = sd["model.decoder.embed_positions.weight"]
+    B = a.decode_bucket
     while t < len(ids) and t < 448:
         s0 = time.time()
-        ds = Decoder(cfg, sd, e.out, base, t, first=(t == len(prompt) - 1), **kw)
-        board.write(ds.tok.addr, np.ascontiguousarray(emb[ids[t]], np.float32).view(np.uint8))
-        s1 = time.time()
-        wd = words_of(ds.g)
-        s2 = time.time()
-        cp = RS.ChainPlan(board, None, at, words=wd)
-        s3 = time.time()
+        first = t == len(prompt) - 1
+        if B:
+            key = (min(448, (t // B + 1) * B), first)
+            if key not in plans:
+                ds = Decoder(cfg, sd, e.out, base, t, first=first, **{**kw, "bucket": key[0]})
+                s1 = time.time()
+                wd = words_of(ds.g)
+                s2 = time.time()
+                plans[key] = (ds, RS.ChainPlan(board, None, at, words=wd))
+                s3 = time.time()
+            else:
+                s1 = s2 = s3 = time.time()
+            ds, cp = plans[key]
+            board.write(ds.tok.addr, np.ascontiguousarray(emb[ids[t]], np.float32).view(np.uint8))
+            for adr, b in ds.step_inputs(t, pos_tab):
+                board.write(adr, b)
+            if cp is not last:              # (the plans share the chain area: another's slots written there)
+                cp.written = False
+                last = cp
+        else:
+            ds = Decoder(cfg, sd, e.out, base, t, first=first, **kw)
+            board.write(ds.tok.addr, np.ascontiguousarray(emb[ids[t]], np.float32).view(np.uint8))
+            s1 = time.time()
+            wd = words_of(ds.g)
+            s2 = time.time()
+            cp = RS.ChainPlan(board, None, at, words=wd)
+            s3 = time.time()
         st = cp.run(board)
         s4 = time.time()
         for k, v in zip(split, (s1 - s0, s2 - s1, s3 - s2, s4 - s3)):
@@ -164,6 +188,9 @@ def main(argv=None) -> int:
     ap.add_argument("--graph-decoder", action="store_true",
                     help="with --graph (board): the decoder as resident graphs too (opentpu/whisper_graph.Decoder: the "
                          "cross K / V once, a step graph a token, the argmax on the device); not transformers' generate")
+    ap.add_argument("--decode-bucket", type=int, default=64,
+                    help="--graph-decoder: one step graph for every position of a bucket of this many (compiled once a "
+                         "bucket; the cache row by RLD, the keys past t masked); 0: a graph each step")
     ap.add_argument("--graph", action="store_true",
                     help="the encoder as one resident graph (opentpu/whisper_graph.py: one chained run), the decoder "
                          "through torchdev as before")

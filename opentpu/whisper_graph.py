@@ -101,7 +101,7 @@ class Decoder:
 
     def __init__(self, cfg, sd: dict, enc_out, base: int, t: int, Tmax: int = 448, prefix: str = "model.decoder.",
                  suppress=(), begin_suppress=(), first: bool = False, wsplit: bool = True, eps: float = 1e-5,
-                 mode: str = "step"):
+                 mode: str = "step", bucket: int | None = None):
         def w(n):
             return np.asarray(sd[prefix + n], np.float32)
 
@@ -137,6 +137,10 @@ class Decoder:
         pos = g.tensor(Tmax, d)
         g.consts.append((pos.addr, np.ascontiguousarray(w("embed_positions.weight")[:Tmax])))
         tok = g.tensor(1, d)
+        # bucket mode: a step's programs the same for every t of its bucket (the host writes the token's position row,
+        # t as an fp32 word and the bucket's key mask; the cache rows by RLD): compiled once a bucket, not once a step
+        posrow, tix, mrow = (g.tensor(1, d), g.tensor(1, 1), g.tensor(1, Tmax)) if bucket else (None, None, None)
+        self.posrow, self.tix, self.mrow, self.bucket, self.Tmax = posrow, tix, mrow, bucket, Tmax
         x, h, q, o, t1, kt, vt = (g.tensor(1, d) for _ in range(7))
         f = g.tensor(1, w("layers.0.fc1.weight").shape[0])
         logits = g.tensor(1, V)
@@ -165,7 +169,7 @@ class Decoder:
             lin(enc_out, (i, "encoder_attn", "k"), self.Kx[i], name=f"p{i}.k")
             lin(enc_out, (i, "encoder_attn", "v"), self.Vx[i], name=f"p{i}.v")
         # ---- a step at position t (the token's embedding row written into tok by the host)
-        g.add(tok, RS.DT(pos.addr + 4 * t * d, 1, d), y=x, name="s.pos")
+        g.add(tok, posrow if bucket else RS.DT(pos.addr + 4 * t * d, 1, d), y=x, name="s.pos")
         for i in range(layers):
             ln = lambda key, nm: g.layer_norm(x, *lnw[i, key], eps, y=h, name=f"s{i}.{nm}")
             ln("self_attn_layer_norm", "ln1")
@@ -174,10 +178,17 @@ class Decoder:
             # every step (compiled once), only the two small copies are a step's own
             lin(h, (i, "self_attn", "k"), kt, name=f"s{i}.k")
             lin(h, (i, "self_attn", "v"), vt, name=f"s{i}.v")
-            g.copy_view(kt.rows(), RS.DT(self.Kc[i].addr + 4 * t * d, 1, d).rows(), name=f"s{i}.kc")
-            g.copy_view(vt.rows(), RS.DT(self.Vc[i].addr + 4 * t * d, 1, d).rows(), name=f"s{i}.vc")
-            g.attention(q, RS.DT(self.Kc[i].addr, t + 1, d), RS.DT(self.Vc[i].addr, t + 1, d), H=H, KVH=H, dh=dh,
-                        groups=[(0, 1, t + 1)], scale=dh ** -0.5, o=o, name=f"s{i}.attn", kv_at=skv)
+            if bucket:
+                g.row_at(kt, self.Kc[i], tix, name=f"s{i}.kc")
+                g.row_at(vt, self.Vc[i], tix, name=f"s{i}.vc")
+                g.attention(q, RS.DT(self.Kc[i].addr, bucket, d), RS.DT(self.Vc[i].addr, bucket, d), H=H, KVH=H,
+                            dh=dh, groups=[(0, 1, bucket)], scale=dh ** -0.5, o=o, name=f"s{i}.attn", kv_at=skv,
+                            mask=mrow.rows(0, 1, 0, bucket))
+            else:
+                g.copy_view(kt.rows(), RS.DT(self.Kc[i].addr + 4 * t * d, 1, d).rows(), name=f"s{i}.kc")
+                g.copy_view(vt.rows(), RS.DT(self.Vc[i].addr + 4 * t * d, 1, d).rows(), name=f"s{i}.vc")
+                g.attention(q, RS.DT(self.Kc[i].addr, t + 1, d), RS.DT(self.Vc[i].addr, t + 1, d), H=H, KVH=H,
+                            dh=dh, groups=[(0, 1, t + 1)], scale=dh ** -0.5, o=o, name=f"s{i}.attn", kv_at=skv)
             lin(o, (i, "self_attn", "out"), t1, name=f"s{i}.out")
             g.add(x, t1, y=x, name=f"s{i}.res1")
             ln("encoder_attn_layer_norm", "ln2")
@@ -206,6 +217,15 @@ class Decoder:
             g.ops = [op for op in g.ops if id(op) not in ids]
         if g.top > cfg.DRAM_BYTES:
             raise MemoryError(f"Whisper decoder graphs reach {g.top / 2**20:.0f} MiB, DRAM {cfg.DRAM_BYTES / 2**20:.0f} MiB")
+
+    def step_inputs(self, t: int, pos_table: np.ndarray) -> list:
+        """Bucket mode: what the host writes before step t's run, [(byte address, uint8 bytes)]: the position row
+        (the table's row t), t as an fp32 word (the cache rows' RLD) and the key mask of the bucket (+inf to t)."""
+        d = self.d
+        m = np.where(np.arange(self.Tmax) <= t, np.inf, -np.inf).astype(np.float32)
+        return [(self.posrow.addr, np.ascontiguousarray(pos_table[t], np.float32).view(np.uint8)),
+                (self.tix.addr, np.array([t], np.float32).view(np.uint8)),
+                (self.mrow.addr, m.view(np.uint8))]
 
     def image(self) -> np.ndarray:
         """The decoder's part of the DRAM image: bytes base .. top (the weights, positions, masks; zero buffers)."""
