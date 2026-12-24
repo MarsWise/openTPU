@@ -229,12 +229,16 @@ def _finish(st, s, t0, n):
     p = ol.exp2(s - m_new[:, None])                           # fused EXP2SUB
     alpha = ol.exp2(st.m - m_new)
     npad = -(-n // D) * D
+    # V's scales folded by the quantizer (QACT CSCALE), given explicitly: the peephole that fuses
+    # quantize(p * vs) is off on a TGSC target, which left a VPU pass over every block of scores
     if npad == n:
-        pq = ol.quantize(p * vs[None, :])                     # V scales folded (QACT CSCALE)
+        pq = ol.quantize(p, cscale=vs)
     else:                                                     # tail block: pad P with zeros
         pp = ol.zeros([G, npad])
-        pp[:, :n].set(p * vs[None, :])
-        pq = ol.quantize(pp)
+        pp[:, :n].set(p)
+        vsp = ol.zeros([npad])
+        vsp[:n].set(vs)
+        pq = ol.quantize(pp, cscale=vsp)
     if getattr(st, "v6", False):
         # 6-bit V^T (KVDesc.v6): acc * alpha on the VPU (TMM GSC has no ASCALE), then P'.V's
         # three plane sums (P' = P * S: each token's S folded as int8 V's scale above; its
