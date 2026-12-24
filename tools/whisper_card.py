@@ -69,6 +69,9 @@ def encoder_graph(a, m, feat, runner, board, cov):
     else:
         board.write(0, img)
         at = -(-(len(img) + (1 << 20)) // 4096) * 4096
+        if a.profile_encoder:
+            e.g.profile(board, at, trace=a.trace_op or (), limit=a.profile_encoder)
+            raise SystemExit(0)
         ch = RS.ChainPlan(board, None, at, words=words)
         t2 = time.time()
         st = ch.run(board, timeout=1200.0)
@@ -188,6 +191,10 @@ def main(argv=None) -> int:
     ap.add_argument("--graph-decoder", action="store_true",
                     help="with --graph (board): the decoder as resident graphs too (opentpu/whisper_graph.Decoder: the "
                          "cross K / V once, a step graph a token, the argmax on the device); not transformers' generate")
+    ap.add_argument("--profile-encoder", type=int, default=0, metavar="N",
+                    help="--graph on the card: the encoder graph's first N programs launched one by one, cycles by "
+                         "op kind (resident.Graph.profile), then stop")
+    ap.add_argument("--trace-op", action="append", help="with --profile-encoder: trace the ops whose name holds this")
     ap.add_argument("--decode-bucket", type=int, default=64,
                     help="--graph-decoder: one step graph for every position of a bucket of this many (compiled once a "
                          "bucket; the cache row by RLD, the keys past t masked); 0: a graph each step")
