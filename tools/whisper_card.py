@@ -70,7 +70,8 @@ def encoder_graph(a, m, feat, runner, board, cov):
         board.write(0, img)
         at = -(-(len(img) + (1 << 20)) // 4096) * 4096
         if a.profile_encoder:
-            e.g.profile(board, at, trace=a.trace_op or (), limit=a.profile_encoder)
+            from opentpu.profile import profile_graph
+            profile_graph(e.g, board, at, trace=a.trace_op or (), limit=a.profile_encoder)
             raise SystemExit(0)
         ch = RS.ChainPlan(board, None, at, words=words)
         t2 = time.time()

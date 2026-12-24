@@ -390,3 +390,39 @@ def profile(kernel, cfg, name: str = "", dram_lat: int = 8, uarch: dict | None =
     p = parse(st["trace"], cfg, comp.programs, name or kernel.__name__)
     p.cycles = st["cycles"]
     return p
+
+
+def profile_graph(self, board, at: int, trace=(), limit: int | None = None, out=print) -> dict:
+    """(a resident.Graph `self`) every program of the graph launched on its own on the card (the image already written), its
+    cycles read; grouped by the op's name with digits dropped (a kind: 'e.q', 'e.attn.' ...).
+    trace: name substrings whose runs are traced (the card's trace buffer) and summarized. limit: the
+    first ops only (a few layers). Returns {kind: [ops, cycles]}."""
+    import re
+    from collections import defaultdict
+    from .host.hwlens import records_to_trace
+    grp = defaultdict(lambda: [0, 0])
+    total = 0
+    for name, prog in self.compile(self.ops[:limit]):
+        board.load(at, prog)
+        tr = any(t in name for t in trace)
+        st = board.run(timeout=120.0, trace={"keep": "first"} if tr else None)
+        c = int(st["cycles"])
+        total += c
+        k = re.sub(r"\d+", "#", name)
+        grp[k][0] += 1
+        grp[k][1] += c
+        if tr:
+            p = parse(records_to_trace(st["trace"]["records"], [prog]), self.cfg, [prog], name)
+            last = max((r.end for r in p.recs if r.end >= 0), default=0)
+            busy = p.unit_busy(0)
+            out(f"TRACE {name}: {c} cycles; units busy over the traced {last}: " + "  ".join(
+                f"{u} {100 * v / max(last, 1):.0f}%" for u, v in busy.items() if v))
+            for cl, v in sorted(p.by_class(0).items(), key=lambda kv: -kv[1]["busy"])[:6]:
+                n = max(v["count"], 1)
+                out(f"    {cl[:20]:20s} x{v['count']:5d} busy {v['busy'] / n:7.1f} dep {v['wait_dep'] / n:7.1f} "
+                    f"unit {v['wait_unit'] / n:7.1f}")
+    out(f"{sum(g[0] for g in grp.values())} programs, {total} cycles")
+    for k, (n, c) in sorted(grp.items(), key=lambda kv: -kv[1][1])[:30]:
+        out(f"  {k[:40]:40s} {n:6d} programs {c:12d} cycles {100 * c / max(total, 1):5.1f} %")
+    return dict(grp)
+
