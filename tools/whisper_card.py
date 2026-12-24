@@ -111,7 +111,7 @@ def decoder_graph(a, m, e, runner, board, cov, prompt, max_new):
         return [cache[k] for k in keys]
     t0 = time.time()
     kw = dict(suppress=sup, begin_suppress=bsup, wsplit=a.wsplit,
-              bucket=448 if a.decode_bucket else None)   # (the prep's allocation as the steps')
+              bucket=a.decode_bucket or None)   # (the prep's allocation as the steps': any bucket allocates the same)
     dp = Decoder(cfg, sd, e.out, base, 0, mode="prep", **kw)
     board.write(base, dp.image())
     at = -(-(dp.g.top + (1 << 20)) // 4096) * 4096

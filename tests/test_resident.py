@@ -773,15 +773,17 @@ def test_row_at_writes_the_indexed_row():
         assert not np.delete(out, t, axis=0).any()
 
 
-def test_masked_attention_over_a_bucket():
+@pytest.mark.parametrize("H,B,ts", [(4, 64, (0, 9, 63)), (20, 192, (150,))])
+def test_masked_attention_over_a_bucket(H, B, ts):
     """Graph.attention(mask=): one query over a bucket of B cache rows, the keys past t masked by a
-    +inf / -inf row; equals softmax attention over the first t + 1 keys (Whisper's decoder step)."""
+    +inf / -inf row; equals softmax attention over the first t + 1 keys (Whisper's decoder step).
+    20 heads x 192 keys: the split path (the keys quantized by programs of their own)."""
     from opentpu.isasim import lean_config
     c = lean_config(DRAM_BYTES=1 << 25)
-    H, dh, B = 4, 64, 64
+    dh = 64
     d = H * dh
     rng = np.random.default_rng(1)
-    for t in (0, 9, 63):
+    for t in ts:
         g = RG.Graph(c)
         q, k, v, o = g.tensor(1, d), g.tensor(B, d), g.tensor(B, d), g.tensor(1, d)
         m = g.tensor(1, B)

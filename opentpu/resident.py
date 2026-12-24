@@ -1267,8 +1267,6 @@ def _attn_op():
             for i, g in enumerate(whole):       # (short: each program quantizes all the keys)
                 self.op(f"{name}.{i}", attention_k, **args, groups=g)
             return o
-        if mask is not None:
-            raise NotImplementedError(f"{name}: a masked attention split into several programs")
         # long (SmolVLA base's vision tower: 1024 queries and keys x 12 heads in one group, a
         # program of 154758 instructions; its text layers: 112 rows x 15 heads, 5617): the keys
         # quantized once by programs of a few KV heads, then the queries in programs of a few
