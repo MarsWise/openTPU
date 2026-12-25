@@ -211,9 +211,6 @@ def main(argv=None) -> int:
     from opentpu import strict as ST
     ST.add_args(ap)
     a = ap.parse_args(argv)
-    if a.backend == "board":
-        from opentpu import progcache as _pc
-        _pc.default_on()           # (a model's programs compiled once: ~/otpu-cache)
     PL = ST.Placement.from_args("whisper_card", a)
     import torch
     from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration, WhisperTokenizer
