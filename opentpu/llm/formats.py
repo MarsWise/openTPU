@@ -38,9 +38,9 @@ MIXES: dict = {
     ("smollm3", 36, 2048, 128256): "gateup@9-35=nvfp4",              # SmolLM3-3B
     ("lfm2", 30, 2048, 65536): "conv=nvfp4,gateup=nvfp4,down=fp4",   # LFM2-2.6B
     # 2026-12-25 on the card (61eee804; llm_card hf rows / row-0 KL, tools/qual/perf.py decode):
-    ("lfm2", 14, 1024, 65536): "conv=fp4,attn=fp4,mlp=fp4",          # LFM2.5-230M: 66.9 -> 95.5 tok/s, KL 0.0006
+    ("lfm2", 14, 1024, 65536): "conv=fp4,attn=fp4,mlp=fp4,head=fp4", # LFM2.5-230M: 66.3 -> 116.6 tok/s, KL 0.0034 (int8 head: 95.5)
     ("qwen3_5_text", 24, 1024, 248320): "gateup=fp4",                # Qwen3.5-0.8B: 19.9 -> 22.1, KL 0.029
-    ("qwen3_5_text", 24, 2048, 248320): "delta=fp4,mlp=fp4",         # Qwen3.5-2B: 8.4 -> 12.0, KL 0.075
+    ("qwen3_5_text", 24, 2048, 248320): "delta=fp4,mlp=fp4",         # Qwen3.5-2B: 8.4 -> 12.0, KL 0.075 (an fp4 head: 15.1 tok/s, KL 0.117 > 0.1)
     # Gemma 4 E2B: none. Its base checkpoint's mix (attn@15-24=fp4,mlp@15-34=fp4) fails on
     # gemma-4-E2B-it, the chat's, as every other mix (the same config: one entry for both)
 }
