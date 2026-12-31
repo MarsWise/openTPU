@@ -185,6 +185,10 @@ def op_checks(cfg, gen: bool = False, waitw: bool = False,
             continue
         if f in (I.V_CMP_GT, I.V_CMP_EQ) and not getattr(cfg, "VCMP", False):
             continue
+        if f in I.V_U8 and not getattr(cfg, "VU8", False):         # CAPS2 bit8
+            continue
+        if f == I.V_RAND and not getattr(cfg, "VRAND", False):     # CAPS2 bit10
+            continue
         if f in I.READS_B:
             modes = [("FULL", I.B_FULL), ("ROW", I.B_ROW), ("COL", I.B_COL)]
             if f != I.V_MAC:                        # VOP MAC takes no SCALAR b (the ISA)

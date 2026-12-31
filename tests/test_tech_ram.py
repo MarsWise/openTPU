@@ -34,8 +34,11 @@ def _trace(tmp: Path, family: str, w: int, n: int, kind: int, seed: int) -> list
             srcs.append(fakeram.write(m, tmp / "macros")["v"])
         (tmp / "map.sv").write_text(flow.sram_map(sorted(ms, key=lambda m: m.name)))
         srcs.append(tmp / "map.sv")
+    from opentpu.rtlsim import VFLAGS            # (OTPU_VERILATOR_COMPILER: gcc 11 needs -std=c++20)
+    i = VFLAGS.index("--compiler") if "--compiler" in VFLAGS else -1
+    cflags = VFLAGS[i:i + 6] if i >= 0 else []
     r = subprocess.run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint",
-                        "-Wno-style", "--top-module", "tb_tech_ram", "-Mdir", str(obj),
+                        "-Wno-style", *cflags, "--top-module", "tb_tech_ram", "-Mdir", str(obj),
                         f"-GW={w}", f"-GN={n}", f"-GKIND={kind}", *map(str, srcs)],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
