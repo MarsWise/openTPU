@@ -44,3 +44,17 @@ constraint changes below take effect in the next build (NOT RUN).
   the new LiteDRAM constraint met.
 - Not covered by report_cdc: paths that cross through ports or unclocked logic (check_timing.rpt
   has none of the "no_clock" / "unconstrained_internal_endpoints" kind in ed482f26).
+
+## Re-check: r8 ddrfloor 61eee804 (2026-12-31)
+
+`reports/cdc.rpt` of `build/vivado-r8-m8-133.33-61eee804-ddrfloor` (Vivado 2024.2.2, routed), SOURCE
+INSPECTION. The waivers above took effect: CDC-1 (652 endpoints), CDC-6 (290), CDC-13 (10442), CDC-15
+(784) and CDC-26 (1024) are all waived; unwaived are CDC-3 (51) and CDC-9 (2), proper ASYNC_REG
+synchronizers, CDC-26 (96, the LiteX FIFO heads as before) and **CDC-10 (2, Critical)**: LiteDRAM's
+CRG reset into `u_ld/FDCE/D` and `u_ld/FDCE_8/D`. The report starts that path at `u_ld/reset_wr_stb_reg/C`,
+while the waiver's `-from` held only `u_ld/reset_storage_reg[*]/C`, so it matched nothing. The waiver now
+takes both (otpu_top_native.tcl); its ground is unchanged (the host never writes ctrl_reset). NOT RUN:
+the next build's cdc.rpt should list no unwaived Critical row.
+
+Card: a full march C- over both channels (2 x 2048 MiB) and `otpu-diag --soak 300` (300 x 139 programs)
+on 61eee804: all pass, STATUS without ECC_DED (PHYSICAL FPGA VERIFIED, 2026-12-31).

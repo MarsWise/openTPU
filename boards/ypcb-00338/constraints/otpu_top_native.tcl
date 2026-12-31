@@ -160,7 +160,9 @@ if {[llength $ld_gs] && [llength $ld_gd]} {
 } else {
   puts "CRITICAL WARNING: \[otpu_top_native.tcl\] LiteDRAM CSR gray pointers: [llength $ld_gs] sources, [llength $ld_gd] synchronizers"
 }
-set rs_src [get_pins -quiet {u_ld/reset_storage_reg[*]/C}]
+# the report starts the path at the strobe (61eee804's cdc.rpt: u_ld/reset_wr_stb_reg/C), the
+# waiver took only the storage: both are its sources
+set rs_src [get_pins -quiet {u_ld/reset_storage_reg[*]/C u_ld/reset_wr_stb_reg/C}]
 set rs_dst [get_pins -quiet {u_ld/FDCE/D u_ld/FDCE_8/D}]
 if {[llength $rs_src] && [llength $rs_dst]} {
   if {[catch {create_waiver -type CDC -id {CDC-10} -user "otpu_native_sys" -description "LiteDRAM's CRG reset: crg_rst0 = rst | (reset_wr_stb & reset_storage\[0\]) into the MMCM / PLL reset registers; the host never writes ctrl_reset, so reset_storage\[0\] stays 0 and the term is constant (no glitch)" -from $rs_src -to $rs_dst} msg]} {

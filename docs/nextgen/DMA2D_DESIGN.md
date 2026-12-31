@@ -1,6 +1,6 @@
 # 2-D LD / ST (rows x stride in one instruction): design note
 
-Status: PLANNED (2026-12-25). Evidence below is PHYSICAL FPGA VERIFIED (61eee804) unless marked.
+Status: RTL SIMULATED (2026-12-31; build and card NOT RUN). PLANNED 2026-12-25. Evidence below is PHYSICAL FPGA VERIFIED (61eee804) unless marked.
 
 ## Why
 
@@ -55,3 +55,21 @@ container with OTPU_VERILATOR_COMPILER=gcc) and a Vivado build by the user.
 
 Expected (estimate): the strided ST / LD of small-channel convolutions from ~20+ cycles to ~4-6 a
 row; YOLO26 311 ms -> roughly 200-250 ms a frame. Effort: several days of RTL and verification.
+
+## Implemented (2026-12-31)
+
+Not the address-FIFO design above: the rows go one after another through the unchanged 1-D
+machinery. When a row ends -- an LD's last segment delivered (`ld_last`), an ST's last chunk issued
+to port B (`st_fin`, the write buffer empty) -- `otpu_dma` loads the next row's dw / de / sw / so /
+sm / sleft / ic / cleft as a start computes them, from `r2_ba` / `r2_nt` (the next row's DRAM byte
+and TMEM word addresses, registers a row ahead), instead of ending. An ST waits for the DRAM's
+acknowledgements (`ackw`) once, after its last row. What this saves per row: the instruction issue
+and, for ST, the write-acknowledgement wait; what it does not: a row's gather and its write run do
+not overlap the next row's (the full design's address FIFO would). The sequencer's footprints
+(`otpu_pkg` fp_ops / fp_ranges) span the rows as LDX's do. `HAS_DMA2D` (default 1) gates the
+logic; CAPS2 bit22 (the board's `DMA2D`, `OTPU_DMA2D=1` in the build) reports it.
+
+Evidence: `tests/test_dma2d.py::test_dma2d_rtl_matches_isa` (random 2-D LD / ST at any alignment,
+1-D reads of rows back, a VOP between, DRAM stalls 0-40): RTL equals the ISA simulator; with
+`HAS_DMA2D` 0 the same test fails (4867 words). RTL regression on the host: 296 passed, 2 skipped.
+Build: `tools/nextgen/card_runs/r8/r8_build_dma2d.cmd` (expected CFG_HASH 213882a2).

@@ -43,6 +43,12 @@
 //       row from the queue (gx_cr: its chunks left, ic its next chunk); the delivery writes a
 //       row's ceil(cols / W) segments from the TMEM row address gx_ta, drs apart, the last one
 //       ending its chunk. Rows start on chunks, so the segments need no shift.
+//   2-D LD / ST (HAS_DMA2D; docs/nextgen/DMA2D_DESIGN.md): w4 rows (0, 1: one), row r moving w3
+//       words between DRAM byte w1 + r * w5 and TMEM word w2 + r * w6. The rows run one after the
+//       other through the 1-D machinery: when a row ends (an LD's last segment delivered, an
+//       ST's last chunk issued to port B) its addresses and counts are loaded again for the next
+//       row from registers computed ahead (r2_*), instead of ending; an ST waits for the DRAM's
+//       acknowledgements (ackw) once, after its last row.
 // The DRAM port may refuse a request (b_gnt low) and read data may take any time to return (in
 // order). An ST or a DSTEP completes once the DRAM has acknowledged all its writes (wr_idle).
 module otpu_dma
@@ -51,7 +57,8 @@ module otpu_dma
   parameter int D     = 32,
   parameter int LANES = 8,
   parameter int DEPTH = 128,                          // LD chunk buffer (a power of two)
-  parameter bit HAS_DSTEP = 1'b1                      // streams: DSTEP, STREAM (SE's tail in u_vpu)
+  parameter bit HAS_DSTEP = 1'b1,                     // streams: DSTEP, STREAM (SE's tail in u_vpu)
+  parameter bit HAS_DMA2D = 1'b1                      // 2-D LD / ST (w4 rows, w5 / w6 strides)
 ) (
   input  logic                    clk,
   input  logic                    rst,
@@ -130,6 +137,11 @@ module otpu_dma
   logic [7:0]   gx_nck;                                // chunks per row (cols <= 4096)
   logic [9:0]   gx_nsr, gx_s;                          // segments per row; the one at sw
   logic         gx_sl;                                 // ... is the row's last
+  // ---- 2-D LD / ST: rows still to start after this one; the next row's DRAM byte and TMEM
+  // word addresses (a step ahead, registers); the strides; the row's words
+  logic [15:0]  r2_left;
+  logic [31:0]  r2_ba, r2_nt, r2_ds, r2_ts, r2_n;
+  wire          r2_more = HAS_DMA2D && r2_left != '0;
 
   function automatic logic in_rng(input logic [31:0] a);
     return (a >= dw) && (a < de);
@@ -772,12 +784,13 @@ module otpu_dma
       ss_req <= 1'b0;
       is_ww <= 1'b0; ww_c1 <= 1'b0; ww_c2 <= 1'b0; ww_sl <= 1'b0; ww_late <= 1'b0; err <= 1'b0;
       is_gx <= 1'b0; gx_su <= 1'b0;
+      r2_left <= '0;
     end else if (start && cmd.op == OP_LDX) begin
       // LDX: the counts from the factors at the setup (gx_su, the next cycle); nothing moves
       // before it (cl_nz, sl_nz low)
       logic [12:0] c;
       c = 13'(cmd.w4[31:16]);
-      is_gx <= 1'b1; is_st <= 1'b0; is_ds <= 1'b0; is_ww <= 1'b0;
+      is_gx <= 1'b1; is_st <= 1'b0; is_ds <= 1'b0; is_ww <= 1'b0; r2_left <= '0;
       gx_su <= 1'b1;
       gx_raw <= cmd.flags[RF_RAW];
       gx_base <= cmd.w1 >> 2;
@@ -804,7 +817,7 @@ module otpu_dma
     end else if (start && (cmd.op == OP_DSTEP || cmd.op == OP_STREAM)) begin
       // the reads start at the setup: a DSTEP's next cycle, a STREAM's once its descriptor is in
       sc <= cmd;
-      is_ds <= 1'b1; is_st <= 1'b0; is_ww <= 1'b0; ds_zero <= cmd.flags[DF_ZERO];
+      is_ds <= 1'b1; is_st <= 1'b0; is_ww <= 1'b0; ds_zero <= cmd.flags[DF_ZERO]; r2_left <= '0;
       is_gx <= 1'b0;
       sleft <= '0; sl_nz <= 1'b0; sl_one <= 1'b0;   // no LD delivery into TMEM
       cleft <= '0; cl_nz <= 1'b0; cl_one <= 1'b0;
@@ -829,6 +842,10 @@ module otpu_dma
       is_ds <= 1'b0;
       is_ww <= (cmd.op == OP_WAITW);
       is_gx <= 1'b0;
+      r2_left <= (HAS_DMA2D && (cmd.op == OP_LD || cmd.op == OP_ST) && cmd.w4[31:16] == '0 &&
+                  cmd.w4[15:0] > 16'd1) ? cmd.w4[15:0] - 16'd1 : '0;
+      r2_ba <= cmd.w1 + cmd.w5; r2_nt <= cmd.w2 + cmd.w6;
+      r2_ds <= cmd.w5; r2_ts <= cmd.w6; r2_n <= n;
       ww_a <= a; ww_t <= cmd.w2; ww_ref <= cmd.w3; ww_mask <= cmd.w4; ww_iv <= cmd.w5;
       ww_to <= cmd.w6; ww_cmp <= cmd.flags[1:0]; ww_tc <= '0;
       ww_c1 <= 1'b0; ww_c2 <= 1'b0; ww_sl <= 1'b0; ww_late <= 1'b0;
@@ -1002,7 +1019,7 @@ module otpu_dma
             end
           end
         end
-        if (ld_last && !is_ww) begin
+        if (ld_last && !is_ww && !(r2_more && !is_gx)) begin
           busy <= 1'b0;
           ld_fin <= 1'b1;
         end
@@ -1055,7 +1072,7 @@ module otpu_dma
           st_wq <= 1'b1;
           st_wn <= occ;
         end
-        if (st_fin && !st_wq && occ == 0) ackw <= 1'b1;
+        if (st_fin && !st_wq && occ == 0 && !r2_more) ackw <= 1'b1;
         if (adv) begin
           if (st_pend) begin
             if (pl) cbm <= '0;                  // the chunk goes into the buffer this cycle
@@ -1083,6 +1100,31 @@ module otpu_dma
             st_fin <= 1'b1;
           end
         end
+      end
+      // 2-D LD / ST: a row ended (the LD's last segment delivered, the ST's last chunk issued):
+      // the next row's addresses and counts, as a start computes them (its DRAM byte and TMEM
+      // word addresses come from registers computed a row ahead)
+      if (r2_more && ((!is_st && !is_gx && !is_ww && !is_ds && ld_last) ||
+                      (is_st && st_fin && !st_wq && occ == 0))) begin
+        logic [31:0] a2, ow2, oc2, nc2, ns2;
+        a2 = r2_ba >> 2;
+        ow2 = a2 % W;
+        oc2 = a2 % CW;
+        dw <= a2;
+        de <= a2 + r2_n;
+        sw <= a2 & ~32'(W - 1);
+        so <= r2_nt - ow2;
+        for (int l = 0; l < W; l++) sm[l] <= (32'(l) >= ow2) && (r2_n > 32'(l) - ow2);
+        ns2 = (r2_n + (ow2 + (W - 1))) >> SWL;
+        sleft <= ns2; sl_nz <= ns2 != 0; sl_one <= ns2 == 1;
+        ic <= a2 & ~32'(CW - 1);
+        nc2 = (r2_n + (oc2 + (CW - 1))) >> CWL;
+        cleft <= nc2; cl_nz <= nc2 != 0; cl_one <= nc2 == 1;
+        st_fin <= 1'b0;
+        cbm <= '0;
+        r2_left <= r2_left - 1'b1;
+        r2_ba <= r2_ba + r2_ds;
+        r2_nt <= r2_nt + r2_ts;
       end
     end
   end

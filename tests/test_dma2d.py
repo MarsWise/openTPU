@@ -94,3 +94,40 @@ def test_stem_graph_bit_exact_and_fewer_instructions(tmp_path):
         counts.append(sum(len(op.prog) for op in lo.plan.ops))
     assert np.array_equal(outs[0], outs[1])
     assert counts[1] < counts[0], counts
+
+
+# ---- RTL (otpu_dma HAS_DMA2D) against the ISA simulator
+def _rtl_case(seed, D=128):
+    """A program of 2-D LDs and STs at random alignments, row counts, strides (rows apart, at
+    times sharing a DRAM chunk, rows overlapping in TMEM never) with 1-D ones and a VOP between,
+    so that the scoreboard orders them by their 2-D footprints."""
+    rng = np.random.default_rng(seed)
+    cfg = lean_config(D=D, DRAM_BYTES=1 << 20, TMEM_WORDS=1 << 14, DMA2D=True)
+    dram = rng.standard_normal(1 << 18).astype(np.float32).view(np.uint8)   # no NaN for the VOP
+    prog, t = [], 64
+    for k in range(6):
+        rows = int(rng.integers(2, 9))
+        n = int(rng.integers(1, 3 * D // 4))
+        srs = 4 * int(rng.integers(n, n + 40)) if rng.random() < 0.7 else 4 * n
+        drs = int(rng.integers(n, n + 9))
+        dra = 4 * int(rng.integers(0, 40000))
+        if k % 2 == 0:
+            prog.append(I.ld(dra, t, n, rows=rows, srs=srs, drs=drs))
+            prog.append(I.vop(I.V_ADD, t, t, t, rows, n, drs, drs, drs))
+            prog.append(I.st(0x80000 + 4 * int(rng.integers(0, 20000)), t, n, rows=rows,
+                             srs=srs, drs=drs))
+        else:
+            prog.append(I.st(dra, t, n, rows=rows, srs=srs, drs=drs))
+            prog.append(I.ld(dra + srs, t + rows * drs + 8, n))        # reads row 1 back (RAW)
+        t += rows * drs + n + 16
+    return cfg, dram, prog + [I.halt()]
+
+
+@pytest.mark.parametrize("seed,stall", [(1, 0), (2, 25), (3, 40), (4, 10)])
+def test_dma2d_rtl_matches_isa(have_verilator, seed, stall):
+    from opentpu import rtlsim
+    cfg, dram, prog = _rtl_case(seed)
+    ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
+    drams, tmems, _ = rtlsim.run(cfg, [prog], [dram.copy()], axi=True, stall=stall, seed=seed)
+    np.testing.assert_array_equal(drams[0], ref.dram)
+    np.testing.assert_array_equal(tmems[0], ref.tmem)

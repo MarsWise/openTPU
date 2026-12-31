@@ -1151,3 +1151,17 @@ separate confirmation before any PCIe-changing operation.
 - Whisper turbo graph: one int8 pass instead of wsplit hi + lo (4 clips: transcripts = fp32): encoder 31.5 -> 23.4 s, image 1339 -> 727 MiB. A decoder step (305 ms) is host-bound (graph 44, compile 106, chain 138, card 16 ms): the t-dependent programs; the fix is the loop on the card.
 - YOLO26n graph 344 -> 311 ms a frame (mAP 0.5214, ORT 0.5321): space-to-depth stem, conv row prefetch, MM interleave. tools/cnn_op_profile.py (+ --trace) shows the rest: one DMA instruction a pixel where a concatenation's channel slice spaces pixels (DMA 74 % busy), QACT ~370 cycles a tile. Next: a 2-D DMA (RTL) or a channel-blocked concat layout.
 - Granite-4.2-3B: down=fp4 only (row 0 KL 1.43 -> 0.032).
+
+## 2026-12-31
+
+- Host Python 3.10 compiler bug fixed (compiler.unnamed: f_locals snapshots kept tiles alive):
+  three host-only pytest failures gone; 3.10 and 3.13 emit identical programs.
+- December 4-bit mixes withdrawn under docs/formats.md's rule (formats_scan): LFM2.5, Qwen3.5-0.8B,
+  Qwen3.5-2B all fail; llm_card's row checks are not a format-quality test.
+- 2-D LD / ST in RTL (RTL regression on the host, Verilator 5.054, 16 workers: test_rtl, test_ldx, test_waitw_rtl, test_stream_rtl, test_scoreboard(_wrap_rtl), test_dma2d: 296 passed, 2 skipped; otpu_dma HAS_DMA2D, rows one after another through the 1-D machinery, one
+  ackw an ST; otpu_pkg footprints; CAPS2 bit22 through the board chain; build script
+  r8_build_dma2d.cmd, CFG_HASH 213882a2). RTL SIMULATED: tests/test_dma2d.py RTL = ISA on random
+  2-D programs with DRAM stalls (fails with HAS_DMA2D 0). Build and card: NOT RUN (the user's build).
+- Card soak: full march C- both channels and 300 x 139 programs, all pass.
+- CDC: 61eee804's cdc.rpt rechecked; the CDC-10 waiver fixed (its -from lacked the strobe).
+- Whisper: the program cache back on by default (warm: 54 s a run against 62).

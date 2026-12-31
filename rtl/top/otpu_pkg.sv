@@ -255,6 +255,11 @@ package otpu_pkg;
       OP_DSTEP: begin
         o.a[0] = 24'(32'(c.w4[15:0]) - 1); o.w[0] = 32'(c.w4[31:16]);
       end
+      OP_LD, OP_ST: begin                // 2-D (w4 rows > 1): the last row's offsets
+        rows = 32'(c.w4[15:0]);
+        o.a[0] = 24'(rows - 1); o.w[0] = c.w5;
+        o.a[1] = 24'(rows - 1); o.w[1] = c.w6;
+      end
       OP_LDX: begin                      // the table's last row (E - 1) and the rows written
         o.a[0] = 24'(c.w7 - 1);                  o.w[0] = c.w5;
         o.a[1] = 24'(32'(c.w4[15:0]) - 1);       o.w[1] = c.w6;
@@ -308,14 +313,26 @@ package otpu_pkg;
     f = '0;
     case (c.op)
       OP_LD: begin
-        f.rd[0] = (|c.w3[31:30]) ? mk(SP_DRAM, 32'd0, 32'hffff_ffff) :
-                  mk(SP_DRAM, c.w1, c.w3 << 2);
-        f.wr[0] = mk(SP_TMEM, c.w2, c.w3);
+        if (c.w4[31:16] == '0 && c.w4[15:0] > 16'd1) begin   // 2-D: rows w5 bytes / w6 words apart
+          f.rd[0] = (|c.w3[31:30]) ? mk(SP_DRAM, 32'd0, 32'hffff_ffff) :
+                    mk_product_span(SP_DRAM, c.w1, p.p0, c.w3 << 2, p.ov[0]);
+          f.wr[0] = mk_product_span(SP_TMEM, c.w2, p.p1, c.w3, p.ov[1]);
+        end else begin
+          f.rd[0] = (|c.w3[31:30]) ? mk(SP_DRAM, 32'd0, 32'hffff_ffff) :
+                    mk(SP_DRAM, c.w1, c.w3 << 2);
+          f.wr[0] = mk(SP_TMEM, c.w2, c.w3);
+        end
       end
       OP_ST: begin
-        f.rd[0] = mk(SP_TMEM, c.w2, c.w3);
-        f.wr[0] = (|c.w3[31:30]) ? mk(SP_DRAM, 32'd0, 32'hffff_ffff) :
-                  mk(SP_DRAM, c.w1, c.w3 << 2);
+        if (c.w4[31:16] == '0 && c.w4[15:0] > 16'd1) begin
+          f.rd[0] = mk_product_span(SP_TMEM, c.w2, p.p1, c.w3, p.ov[1]);
+          f.wr[0] = (|c.w3[31:30]) ? mk(SP_DRAM, 32'd0, 32'hffff_ffff) :
+                    mk_product_span(SP_DRAM, c.w1, p.p0, c.w3 << 2, p.ov[0]);
+        end else begin
+          f.rd[0] = mk(SP_TMEM, c.w2, c.w3);
+          f.wr[0] = (|c.w3[31:30]) ? mk(SP_DRAM, 32'd0, 32'hffff_ffff) :
+                    mk(SP_DRAM, c.w1, c.w3 << 2);
+        end
       end
       OP_LDX: begin
         // any row of the table (rows 0..E-1, srs apart) is read; the indices; the rows written
