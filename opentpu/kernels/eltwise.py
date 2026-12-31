@@ -32,14 +32,18 @@ BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a,
 PING = 2
 
 
-def rows_ping(N: int, tiles: int, M: int, reserve_vectors: int = 4) -> tuple[int, int]:
+def rows_ping(N: int, tiles: int, M: int, reserve_vectors: int = 4,
+              extra: int = 0) -> tuple[int, int]:
     """(rows a tile, tiles to alternate): PING sets of `tiles` when they fit TMEM and the loop has
-    more than one block, else one set (rows_a_tile's)."""
+    more than one block, else one set (rows_a_tile's). `extra`: [R, N] temporaries the block's
+    work holds besides its tiles, once whatever the sets (a TFN's result: with one set it fit the
+    room rows_a_tile leaves, two sets of [16, 2816] and the temporary did not -- LFM3-Omni's SiLU,
+    2026-12-31)."""
     R1 = rows_a_tile(N, tiles, reserve_vectors)
     if M <= R1 or PING == 1:
         return R1, 1
     try:
-        return rows_a_tile(N, tiles * PING, reserve_vectors), PING
+        return rows_a_tile(N, tiles * PING + extra, reserve_vectors), PING
     except ol.CompileError:
         return R1, 1
 
@@ -87,7 +91,7 @@ def unary(x, y, M: int, N: int, fn: str):
     """y [M, N] = fn(x)."""
     f = UNARY[fn]
     k = 3 if fn in ("elu",) else 1                     # (ELU's max / exp2 / min live together)
-    R, ping = rows_ping(N, k, M)
+    R, ping = rows_ping(N, k, M, extra=1)           # (f's result before v.set copies it)
     ts = [ol.empty([R, N], dense=True) for _ in range(ping)]
     blocks = [(m0, min(R, M - m0)) for m0 in range(0, M, R)]
 
