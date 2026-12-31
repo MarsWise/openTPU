@@ -764,12 +764,14 @@ def test_pool_file_counts_its_reads_by_the_page_cache(tmp_path):
     import os
 
     from opentpu.host.offload import PoolFile, to_split
-    slot, n = 4096 * 4, 6
+    slot, n = 4096 * 4, 330
     x = np.random.default_rng(0).integers(0, 256, (4, slot), dtype=np.uint8)
     f = tmp_path / "pool.bin"
     f.write_bytes(x.tobytes())
-    os.truncate(f, slot * n)                            # experts 4 and 5: holes
-    for split, hole in ((False, 4), (True, 5)):
+    # experts 4.. are holes; the two read stay ~5 MiB past the written ones, beyond the kernel's
+    # read-ahead of experts 1-2 (an ext4 host read ahead into experts 4 and 5: "cached")
+    os.truncate(f, slot * n)
+    for split, hole in ((False, 320), (True, 325)):
         pf = PoolFile(f, slot, split=split)
         pf.willneed([1, 2])                             # (a hint to the kernel, or nothing)
         if pf.resident(range(n)) is None:
