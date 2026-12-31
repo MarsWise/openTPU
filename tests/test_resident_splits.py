@@ -40,7 +40,7 @@ def test_attention_kv_rows_split_is_the_whole():
 
 def test_layer_norm_rows_split_is_the_whole():
     big = lean_config(DRAM_BYTES=1 << 26)
-    small = dataclasses.replace(big, IMEM_WORDS=8192)      # 1024 instructions
+    small = dataclasses.replace(big, IMEM_WORDS=4096)      # 512 instructions (dense elementwise tiles fit LN_ROWS+16 rows in 1024)
     L = RG.LN_ROWS + 16
     a, na = _run(big, L, 32, 1, False)
     b, nb = _run(small, L, 32, 1, False)

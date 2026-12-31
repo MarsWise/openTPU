@@ -734,6 +734,11 @@ def unnamed(rc: int, limit: int, x) -> bool:
     containers and attributes, and the variables of the calling frames are checked here."""
     if rc > limit:
         return False
+    if sys.version_info < (3, 13):
+        # Before 3.13 (PEP 667) reading f_locals stores a dict snapshot in the frame that keeps
+        # every local alive: tiles stayed allocated (TMEM exhausted) and later counts ran high
+        # (no in-place reuse). Locals are strong references there, so the count above suffices.
+        return True
     f = sys._getframe(2)            # skip this function and the ol function that received x
     while f is not None and f.f_code is not _TRACE_CODE:     # frames above the trace hold no tiles
         if builtins.any(v is x for v in f.f_locals.values()):
